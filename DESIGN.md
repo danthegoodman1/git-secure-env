@@ -305,7 +305,9 @@ with `gse grant --key`. Hardware-backed keys come later through age plugins
 - `gse grant <github-user>... --scope team` fetches
   `https://github.com/<user>.keys`, writes an owner block, re-encrypts every
   file in the scope, and stages the changes.
-- `gse grant --key <pubkey> --name <label> --scope ci` adds a key directly.
+- `gse grant --key <pubkey> --name <label> --scope ci` adds a key directly:
+  an `ssh-ed25519` or `ssh-rsa` public key (a full `.pub` line works; gse
+  drops the comment), or a gse key (`age1...`).
 - `gse grant --new-key github-actions --scope ci` generates a key pair, adds
   the public key, and prints the secret key once for a CI secret.
 - `gse revoke <name> --scope team` removes the owner block and re-encrypts
