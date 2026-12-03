@@ -1,8 +1,8 @@
-//! The encrypted payload: a comment header naming the recipient list, then the
-//! file's content. The header is dotenv comments, so `age -d` output still
-//! loads as an env file.
+//! The encrypted payload: a comment header naming the recipient list and any
+//! revoked keys, then the file's content. The header is dotenv comments, so
+//! `age -d` output still loads as an env file.
 
-use crate::recipients::{Owner, RecipientList};
+use crate::recipients::{Owner, RecipientList, Revoked};
 use anyhow::{Result, anyhow};
 
 pub const BEGIN: &str = "# gse-recipients v1";
@@ -16,6 +16,9 @@ pub fn wrap(list: &RecipientList, content: &[u8]) -> Vec<u8> {
         for key in &owner.keys {
             out.push_str(&format!("# {key} {}\n", owner.label()));
         }
+    }
+    for r in &list.revoked {
+        out.push_str(&format!("# {}\n", r.line()));
     }
     out.push_str(END);
     out.push('\n');
@@ -46,6 +49,14 @@ pub fn unwrap(data: &[u8]) -> Result<(RecipientList, Vec<u8>)> {
         let entry = text
             .strip_prefix("# ")
             .ok_or_else(|| anyhow!("invalid recipient header line {text:?}"))?;
+        if entry.starts_with("revoked:") {
+            let r = Revoked::parse(entry)
+                .ok_or_else(|| anyhow!("invalid recipient header line {text:?}"))?;
+            if !list.is_revoked(&r.key) {
+                list.revoked.push(r);
+            }
+            continue;
+        }
         let (key, label) = entry
             .rsplit_once(" @")
             .ok_or_else(|| anyhow!("invalid recipient header line {text:?}"))?;
@@ -79,6 +90,10 @@ mod tests {
         o.keys
             .push(age::x25519::Identity::generate().to_public().to_string());
         list.upsert(o);
+        list.revoke_key(
+            &age::x25519::Identity::generate().to_public().to_string(),
+            "@key:old",
+        );
         let data = wrap(&list, b"A=1\n# comment\n");
         let (back, content) = unwrap(&data).unwrap();
         assert_eq!(back, list);

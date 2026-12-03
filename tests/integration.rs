@@ -640,7 +640,7 @@ fn a_taken_handle_is_refused() {
     let out = other.git_out(&o, &["commit", "-q", "-m", "x"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("belongs to someone else"),
+        String::from_utf8_lossy(&out.stderr).contains("your keys cannot open .gse/users/dan"),
         "{}",
         text(&out)
     );
@@ -773,7 +773,15 @@ fn hooks_run_the_installed_binary_then_fall_back_to_path() {
     let laptop = world.machine("laptop", "dan");
     let copy = laptop.root.join("opt/gse");
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::copy(gse_bin(), &copy).unwrap();
+    // `cp` writes the copy in its own process. A write handle held here could
+    // leak into another test's fork and make running the copy fail with
+    // "text file busy".
+    let out = Command::new("cp")
+        .arg(gse_bin())
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
     let out = laptop.run_raw(&copy, &laptop.root, &["install"], &[]);
     assert!(out.status.success(), "{}", text(&out));
     laptop.gse(&laptop.root, &["keygen", "--handle", "dan"]);
@@ -808,4 +816,114 @@ fn hooks_run_the_installed_binary_then_fall_back_to_path() {
     assert!(changed.contains(cipher), "{changed}");
     let doctor = String::from_utf8_lossy(&laptop.gse_out(&a, &["doctor"]).stdout).into_owned();
     assert!(doctor.contains("which is gone"), "{doctor}");
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn machines_with_their_own_keys_share_personal_files() {
+    let world = World::new();
+    let laptop = world.machine("laptop", "dan");
+    laptop.setup();
+    let a = start(&world, &laptop, "A=1\n");
+
+    // The desktop has a key of its own, so it cannot read dan's files yet.
+    let desktop = world.machine("desktop", "dan");
+    desktop.setup();
+    let b = desktop.clone(&world, "repo");
+    assert!(!b.join(".env.local").exists());
+
+    let key = desktop.public_key();
+    let refused = laptop.gse_out(&a, &["grant", "someone", "--scope", "user"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    let args = [
+        "grant", "--key", &key, "--name", "desktop", "--scope", "user",
+    ];
+    laptop.gse(&a, &args);
+    assert!(read(&laptop.home.join(".config/gse/recipients.txt")).contains(&key));
+    laptop.gse(&a, &["commit", "-m", "Add my desktop's key"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+
+    desktop.git(&b, &["pull", "-q", "--no-rebase"]);
+    assert_eq!(read(&b.join(".env.local")), "A=1\n");
+
+    // The desktop keeps the laptop's key, which its own list lacks.
+    write(&b.join(".env.local"), "A=2\n");
+    let out = desktop.gse_out(&b, &["commit", "-m", "desktop edit"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        stderr(&out).contains("this machine's list lacks"),
+        "{}",
+        text(&out)
+    );
+    desktop.git(&b, &["push", "-q", "origin", "main"]);
+    laptop.git(&a, &["pull", "-q", "--no-rebase"]);
+    assert_eq!(read(&a.join(".env.local")), "A=2\n");
+
+    desktop.gse(&b, &["refresh", "--me"]);
+    let list = read(&desktop.home.join(".config/gse/recipients.txt"));
+    assert!(list.contains(&laptop.public_key()), "{list}");
+    let out = desktop.gse_out(&b, &["sync"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!stderr(&out).contains("lacks"), "{}", text(&out));
+}
+
+#[test]
+fn a_revoked_personal_key_stays_off_on_every_machine() {
+    let world = World::new();
+    let laptop = world.machine("laptop", "dan");
+    laptop.setup();
+    let a = start(&world, &laptop, "A=1\n");
+    let desktop = world.machine("desktop", "dan");
+    desktop.setup();
+    let server = world.machine("server", "dan");
+    server.setup();
+    let server_key = server.public_key();
+    for (m, name) in [(&desktop, "desktop"), (&server, "server")] {
+        let key = m.public_key();
+        laptop.gse(
+            &a,
+            &["grant", "--key", &key, "--name", name, "--scope", "user"],
+        );
+    }
+    laptop.gse(&a, &["commit", "-m", "Add machines"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+
+    // The desktop adopts the full list, server key included.
+    let b = desktop.clone(&world, "repo");
+    assert_eq!(read(&b.join(".env.local")), "A=1\n");
+    desktop.gse(&b, &["refresh", "--me"]);
+    let desktop_list = desktop.home.join(".config/gse/recipients.txt");
+    assert!(read(&desktop_list).contains(&server_key));
+
+    // A machine cannot revoke its own key.
+    let own = desktop.gse_out(&b, &["revoke", "desktop", "--scope", "user"]);
+    assert!(!own.status.success(), "{}", text(&own));
+
+    let out = laptop.gse_out(&a, &["revoke", "server", "--scope", "user"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(stderr(&out).contains("rotate"), "{}", text(&out));
+    laptop.gse(&a, &["commit", "-m", "Revoke the server"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+
+    // The desktop's next commit leaves the server off, and its list drops it.
+    desktop.git(&b, &["pull", "-q", "--no-rebase"]);
+    write(&b.join(".env.local"), "A=2\n");
+    desktop.gse(&b, &["commit", "-m", "desktop edit"]);
+    let list = read(&desktop_list);
+    assert!(
+        list.contains(&format!("# revoked: {server_key} @key:server")),
+        "{list}"
+    );
+    assert!(!list.lines().any(|l| l == server_key), "{list}");
+    let mirror = read(&b.join(".gse/users/dan/recipients.txt"));
+    assert!(!mirror.lines().any(|l| l == server_key), "{mirror}");
+    desktop.git(&b, &["push", "-q", "origin", "main"]);
+
+    let s = server.clone(&world, "repo");
+    assert!(!s.join(".env.local").exists());
+    laptop.git(&a, &["pull", "-q", "--no-rebase"]);
+    assert_eq!(read(&a.join(".env.local")), "A=2\n");
 }

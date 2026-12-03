@@ -25,7 +25,8 @@ Most people set gse up through their coding agent. Paste this into Claude
 Code, Codex, or any other coding agent:
 
 ````text
-Set up git-secure-env (gse) in this repository: https://github.com/danthegoodman1/git-secure-env
+Set up git-secure-env (gse) in this repository. Its README documents every step:
+https://github.com/danthegoodman1/git-secure-env
 
 1. Run `gse --version`. If gse is missing, ask me before installing it with:
    - macOS/Linux: curl -fsSL https://github.com/danthegoodman1/git-secure-env/releases/latest/download/install.sh | sh
@@ -36,9 +37,14 @@ Set up git-secure-env (gse) in this repository: https://github.com/danthegoodman
    installer printed.
 2. Run `gse doctor`. If it reports missing hooks, run `gse install`, which adds
    global git hooks, and run `gse doctor` again.
-3. If it reports no identity, ask whether I have one from another machine. If
-   I do, have me copy it here and run `gse keygen --import <file>`. If not, ask
-   me for a handle (default: my username) and run `gse keygen --handle <handle>`.
+3. If it reports no identity, ask whether I use gse on another machine.
+   - If I do, either have me copy my identity here and run
+     `gse keygen --import <file>`, or run `gse keygen --handle <my handle>`,
+     have me grant the key it prints from the other machine, then pull and run
+     `gse refresh --me`, as the README's "Use several machines" section
+     describes.
+   - If not, ask me for a handle (default: my username) and run
+     `gse keygen --handle <handle>`.
    Never read or print the identity's contents. Remind me to back up
    ~/.config/gse/identity.txt in a password manager.
 4. Run `gse init`. It tracks the repository's untracked `.env*` files as my
@@ -50,9 +56,10 @@ Set up git-secure-env (gse) in this repository: https://github.com/danthegoodman
 The section `gse init` adds to `AGENTS.md` tells later agent sessions how the
 repository's env files work.
 
-Use an agent on your own machine. An agent in a cloud VM would leave gse and
-your identity on a throwaway machine; give it a key of its own, as with
-[CI](#ci).
+Run the agent on your own machine. For an agent in a cloud VM, treat the VM
+as another machine: grant its key as [Use several
+machines](#use-several-machines) describes, and revoke the key when you
+finish.
 
 ## Features
 
@@ -60,8 +67,9 @@ your identity on a throwaway machine; give it a key of its own, as with
 decrypting, and staging.
 
 **Personal files.** Each developer's `.env.local` lives in
-`.gse/users/<handle>/`, readable only by them and synced across their
-machines. Teammates' files never collide.
+`.gse/users/<handle>/`, readable only by their keys and synced across their
+machines. Each machine can share one key or have its own. Teammates' files
+never collide.
 
 **Team and CI scopes.** Shared scopes such as `.gse/shared/team/` hold files
 encrypted to a group. Grant access by GitHub username, and gse fetches their
@@ -157,6 +165,36 @@ attributes), gitignores the env files it tracks, and adds a gse section to
 `AGENTS.md`. Templates such as `.env.example` stay as they are. On a
 new clone, the checkout hook decrypts your files.
 
+### Use several machines
+
+Your personal files encrypt to your personal key list. A machine gets access
+in one of three ways:
+
+- **Copy your identity.** Run `gse keygen --import <file>` with
+  `~/.config/gse/identity.txt` from a machine you already use.
+- **Use your GitHub SSH keys.** `gse keygen --github <you>` adds every
+  `ssh-ed25519` and `ssh-rsa` key on your GitHub account to the list. Run it on
+  each machine; `gse refresh --me` picks up keys you add to GitHub later.
+- **Grant the machine's own key.** On the new machine, `gse keygen` prints its
+  key; an SSH public key works too. On a machine that already has access:
+
+```sh
+gse grant --key age1... --name desktop --scope user     # its gse key
+gse grant --key "$(cat desktop.pub)" --name desktop --scope user   # or its SSH key
+gse commit -m "Add my desktop's key" && git push
+```
+
+Then pull on the new machine and run `gse refresh --me`, which adds your other
+machines' keys to its list. Each of your repositories gets a new key at its
+next commit from a machine whose list has it.
+
+To remove a machine, revoke its key from another machine, then rotate the
+secrets it could read. Your other machines drop the key when they next sync.
+
+```sh
+gse revoke desktop --scope user
+```
+
 ### Share with a team
 
 ```sh
@@ -236,7 +274,7 @@ DATABASE_URL= #personal
 | `gse status` | Each tracked file's scope and sync state |
 | `gse sync` | Decrypt incoming changes, encrypt and stage local ones |
 | `gse commit` | Sync, then commit only `.gse/` |
-| `gse grant`, `gse revoke`, `gse refresh` | Manage who can read a shared scope |
+| `gse grant`, `gse revoke`, `gse refresh` | Manage who can read a shared scope or your personal files |
 | `gse run`, `gse export` | Use a stack's layered environment |
 | `gse decrypt` | Write plaintext files from `.gse/` (CI, recovery) |
 
@@ -264,8 +302,13 @@ with unresolved conflict markers. `GSE_SKIP=1` skips gse for one command.
 - Plaintext stays gitignored. A machine without gse syncs nothing and leaks
   nothing.
 - Each ciphertext carries its recipient list inside the encryption. Hooks
-  encrypt to that list, so editing `recipients.txt` changes nothing; only
-  `grant`, `revoke`, and `refresh`, which require decrypting, change it.
+  encrypt shared files to that list, so editing `recipients.txt` changes
+  nothing; only `grant`, `revoke`, and `refresh`, which require decrypting,
+  change it.
+- Personal files encrypt to the keys already on them plus this machine's
+  list, so no machine drops a key you added on another. A key someone else
+  adds to your directory stays until you revoke it, and gse warns about it
+  whenever it re-encrypts one of your files.
 - Pulls report recipient changes with the commit and author.
 - Revoking re-encrypts, but git history keeps old versions: rotate the
   secrets.

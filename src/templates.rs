@@ -28,7 +28,9 @@ pull, checkout, and rebase.
 - `gse sync` encrypts and stages changed env files. `gse commit` also commits
   them, which you need when an env file is the only change.
 - `gse run -- <cmd>` runs a command with the layered environment.
-- `gse --help` and `gse <command> --help` document every command.
+- `gse --help` and `gse <command> --help` document every command. The
+  [gse README](https://github.com/danthegoodman1/git-secure-env#readme) covers
+  installation, using several machines, and sharing with a team.
 
 ## Layout
 
@@ -52,11 +54,12 @@ pub fn agents_section() -> String {
 This repo uses [git-secure-env]({REPO_URL})
 (`gse`) to store env files encrypted in `.gse/`. Plaintext files such as
 `.env.local` stay gitignored; git hooks encrypt them on commit and decrypt them
-after pull, checkout, and rebase.
+after pull, checkout, and rebase. [gse's README]({REPO_URL}#readme)
+documents installation and every command.
 
 - Before working with env files, run `gse --version`. If gse is missing, ask
-  the user before installing it, then run `gse install`, `gse doctor`, and
-  `gse sync`.
+  the user before installing it as the README describes, then run
+  `gse install`, `gse doctor`, and `gse sync`.
 - Edit the plaintext env files; gse rewrites the `.age` files in `.gse/`.
 - When env files are the only change, commit with `gse commit`.
 - Keep secret values out of logs, commits, and chat.

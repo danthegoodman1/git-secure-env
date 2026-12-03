@@ -83,8 +83,8 @@ pub fn driver(base: &Path, ours: &Path, theirs: &Path, path: &str) -> Result<i32
     };
     let list = match &entry.scope {
         Scope::User(_) => match &ctx.me {
-            Some(me) => me.personal.clone(),
-            None => da.list.clone(),
+            Some(me) => RecipientList::union(&[&da.list, &db.list, &me.personal]),
+            None => RecipientList::union(&[&da.list, &db.list]),
         },
         Scope::Shared(_) => RecipientList::merge3(&o_list, &da.list, &db.list),
     };

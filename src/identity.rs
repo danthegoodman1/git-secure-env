@@ -67,6 +67,23 @@ impl Identities {
         Ok(ids)
     }
 
+    /// Public keys of the identities here: gse keys and `~/.ssh` key pairs.
+    pub fn public_keys(&self) -> std::collections::BTreeSet<String> {
+        let mut keys: std::collections::BTreeSet<String> = self
+            .native
+            .iter()
+            .map(|id| id.to_public().to_string())
+            .collect();
+        for key in &self.ssh {
+            let mut pub_path = key.path.clone().into_os_string();
+            pub_path.push(".pub");
+            if let Ok(text) = std::fs::read_to_string(&pub_path) {
+                keys.insert(crate::recipients::normalize_key(&text));
+            }
+        }
+        keys
+    }
+
     fn add_text(&mut self, text: &str, source: &str) -> Result<()> {
         if text.contains("-----BEGIN") {
             let id = age::ssh::Identity::from_buffer(text.as_bytes(), Some(source.to_string()))?;

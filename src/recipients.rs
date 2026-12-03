@@ -2,7 +2,9 @@
 //!
 //! On disk a list is a valid age recipients file. An owner line,
 //! `# @github:alice (refreshed 2026-11-24)`, starts a block, and the keys
-//! below it belong to that owner until the next owner line.
+//! below it belong to that owner until the next owner line. A personal list
+//! also records revoked keys as `# revoked: <key> @key:desktop` comments, so a
+//! key revoked on one machine stays off the files every machine encrypts.
 
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeSet;
@@ -62,9 +64,33 @@ impl Owner {
     }
 }
 
+/// A key revoked from a personal list, with the owner label it had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revoked {
+    pub key: String,
+    pub label: String,
+}
+
+impl Revoked {
+    /// The comment text, without its leading `# `.
+    pub fn line(&self) -> String {
+        format!("revoked: {} {}", self.key, self.label)
+    }
+
+    /// Parses `revoked: <key> @<kind>:<name>`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let rest = text.strip_prefix("revoked:")?.trim();
+        let (key, label) = rest.rsplit_once(" @")?;
+        let key = normalize_key(key);
+        let label = format!("@{label}");
+        (!key.is_empty() && Owner::parse_label(&label).is_some()).then_some(Self { key, label })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecipientList {
     pub owners: Vec<Owner>,
+    pub revoked: Vec<Revoked>,
 }
 
 pub enum KeyCheck {
@@ -149,6 +175,12 @@ impl RecipientList {
                     && let Some(owner) = list.owners.last_mut()
                 {
                     owner.unsupported.push(normalize_key(key));
+                } else if comment.starts_with("revoked:") {
+                    let r = Revoked::parse(comment)
+                        .ok_or_else(|| anyhow!("line {}: invalid revoked key", i + 1))?;
+                    if !list.is_revoked(&r.key) {
+                        list.revoked.push(r);
+                    }
                 }
                 continue;
             }
@@ -194,6 +226,12 @@ impl RecipientList {
                 out.push_str(&format!("# unsupported by age: {key}\n"));
             }
         }
+        if !self.revoked.is_empty() {
+            out.push_str("\n# Revoked keys, kept off every file:\n");
+            for r in &self.revoked {
+                out.push_str(&format!("# {}\n", r.line()));
+            }
+        }
         out
     }
 
@@ -209,6 +247,100 @@ impl RecipientList {
 
     pub fn is_empty(&self) -> bool {
         self.keys().next().is_none()
+    }
+
+    pub fn revoked_set(&self) -> BTreeSet<String> {
+        self.revoked.iter().map(|r| r.key.clone()).collect()
+    }
+
+    pub fn is_revoked(&self, key: &str) -> bool {
+        self.revoked.iter().any(|r| r.key == key)
+    }
+
+    /// The label of the owner that holds `key`.
+    pub fn label_of(&self, key: &str) -> Option<String> {
+        self.owners
+            .iter()
+            .find(|o| o.keys.iter().any(|k| k == key))
+            .map(Owner::label)
+    }
+
+    /// Removes `key` from its owner, dropping an owner left with nothing.
+    pub fn remove_key(&mut self, key: &str) {
+        for owner in &mut self.owners {
+            owner.keys.retain(|k| k != key);
+        }
+        self.owners
+            .retain(|o| !o.keys.is_empty() || !o.unsupported.is_empty());
+    }
+
+    /// Removes `key` and records it as revoked under `label`.
+    pub fn revoke_key(&mut self, key: &str, label: &str) {
+        self.remove_key(key);
+        if !self.is_revoked(key) {
+            self.revoked.push(Revoked {
+                key: key.to_string(),
+                label: label.to_string(),
+            });
+        }
+    }
+
+    pub fn unrevoke(&mut self, key: &str) {
+        self.revoked.retain(|r| r.key != key);
+    }
+
+    /// Adds `key` to the owner with `kind` and `name`, creating the owner.
+    pub fn add_key(&mut self, kind: OwnerKind, name: &str, key: &str) {
+        if self.keys().any(|k| k == key) {
+            return;
+        }
+        match self
+            .owners
+            .iter_mut()
+            .find(|o| o.kind == kind && o.name == name)
+        {
+            Some(owner) => owner.keys.push(key.to_string()),
+            None => {
+                let mut owner = Owner::new(kind, name);
+                owner.keys.push(key.to_string());
+                self.owners.push(owner);
+            }
+        }
+    }
+
+    /// Every key and revocation in `lists`, minus the revoked keys. Owners
+    /// keep the order and labels of the first list that names them, and a key
+    /// stays with the first owner that lists it.
+    pub fn union(lists: &[&RecipientList]) -> RecipientList {
+        let mut out = RecipientList::default();
+        for list in lists {
+            for r in &list.revoked {
+                if !out.is_revoked(&r.key) {
+                    out.revoked.push(r.clone());
+                }
+            }
+        }
+        let mut seen = out.revoked_set();
+        for list in lists {
+            for owner in &list.owners {
+                let mut keys = Vec::new();
+                for key in &owner.keys {
+                    if seen.insert(key.clone()) {
+                        keys.push(key.clone());
+                    }
+                }
+                match out.owners.iter_mut().find(|o| o.label() == owner.label()) {
+                    Some(existing) => existing.keys.extend(keys),
+                    None if !keys.is_empty() || !owner.unsupported.is_empty() => {
+                        let mut kept = owner.clone();
+                        kept.keys = keys;
+                        out.owners.push(kept);
+                    }
+                    None => {}
+                }
+            }
+        }
+        out
     }
 
     fn pairs(&self) -> BTreeSet<(String, String)> {
@@ -347,6 +479,27 @@ mod tests {
         let keys = merged.key_set();
         assert!(keys.contains(&k1) && keys.contains(&k3) && keys.contains(&k4));
         assert!(!keys.contains(&k2));
+    }
+
+    #[test]
+    fn revoked_keys_round_trip_and_win_unions() {
+        let (k1, k2, k3) = (key(), key(), key());
+        let mut local = RecipientList::default();
+        local.add_key(OwnerKind::Key, "dan", &k1);
+        local.add_key(OwnerKind::Key, "desktop", &k2);
+        local.revoke_key(&k2, "@key:desktop");
+        assert_eq!(local.key_set().len(), 1);
+        let again = RecipientList::parse(&local.render(&["title"])).unwrap();
+        assert_eq!(again, local);
+
+        let mut embedded = RecipientList::default();
+        embedded.add_key(OwnerKind::Key, "dan", &k1);
+        embedded.add_key(OwnerKind::Key, "desktop", &k2);
+        embedded.add_key(OwnerKind::Key, "server", &k3);
+        let merged = RecipientList::union(&[&embedded, &local]);
+        assert_eq!(merged.key_set(), [k1.clone(), k3.clone()].into());
+        assert!(merged.is_revoked(&k2));
+        assert_eq!(merged.label_of(&k3).as_deref(), Some("@key:server"));
     }
 
     #[test]
