@@ -3,7 +3,7 @@
 //! `GSE_GITHUB_URL` replaces the base URL; a `file://<dir>` value reads
 //! `<dir>/<user>.keys` instead, for tests and offline mirrors.
 
-use crate::recipients::{KeyCheck, Owner, OwnerKind, check_key, normalize_key};
+use crate::recipients::{Owner, OwnerKind, check_key, normalize_key};
 use anyhow::{Context, Result, bail};
 
 pub fn fetch_keys(user: &str) -> Result<Vec<String>> {
@@ -32,15 +32,15 @@ pub fn fetch_keys(user: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// An owner block for a GitHub user: keys age supports, plus the rest
+/// An owner block for a GitHub user: their ssh-rsa keys, plus the rest
 /// recorded as unsupported.
 pub fn owner(user: &str) -> Result<Owner> {
     let mut owner = Owner::new(OwnerKind::Github, user);
     owner.note = Some(format!("refreshed {}", crate::util::today()));
     for key in fetch_keys(user)? {
         match check_key(&key) {
-            KeyCheck::Supported => owner.keys.push(key),
-            KeyCheck::Unsupported(_) | KeyCheck::Invalid(_) => owner.unsupported.push(key),
+            Ok(()) => owner.keys.push(key),
+            Err(_) => owner.unsupported.push(key),
         }
     }
     Ok(owner)

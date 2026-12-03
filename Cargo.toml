@@ -11,7 +11,8 @@ keywords = ["git", "dotenv", "secrets", "age", "encryption"]
 categories = ["command-line-utilities", "cryptography"]
 
 [dependencies]
-age = { version = "0.12", features = ["ssh", "armor"] }
+age = { version = "0.13", features = ["ssh", "armor"] }
+age-core = "0.13"
 anyhow = "1.0.105"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }

@@ -11,6 +11,7 @@
 
 use crate::config::{self, RepoConfig};
 use crate::git::{self, Repo};
+use crate::recipients::{POST_QUANTUM_HINT, RecipientList, rsa_note};
 use crate::sync::Ctx;
 use crate::ui;
 use crate::util::{set_executable, write_file};
@@ -470,13 +471,19 @@ pub fn doctor(self_test: bool) -> Result<bool> {
     let me = crate::sync::load_me()?;
     match (&me, crate::identity::load_own()?) {
         (Some(me), Some(_)) => r.pass(format!(
-            "identity {} (handle {}, {} personal recipient key{})",
+            "post-quantum identity {} (handle {}, {} personal recipient key{})",
             config::identity_path()?.display(),
             me.handle,
             me.personal.key_set().len(),
             if me.personal.key_set().len() == 1 { "" } else { "s" }
         )),
         _ => r.fail("no gse identity; run `gse keygen` (or `gse keygen --import` with your key from another machine)"),
+    }
+    if let Some(me) = &me {
+        let rsa = me.personal.rsa_owners();
+        if !rsa.is_empty() {
+            r.warn(rsa_note("your personal files", &rsa));
+        }
     }
 
     if let Some(repo) = Repo::discover()?
@@ -507,6 +514,22 @@ pub fn doctor(self_test: bool) -> Result<bool> {
         }
         if !repo.root.join(".gse/.gitattributes").exists() {
             r.fail(".gse/.gitattributes is missing; `gse init` restores it");
+        }
+        for scope in crate::sync::shared_scopes(&repo.root) {
+            let mirror = repo
+                .root
+                .join(format!(".gse/shared/{scope}/recipients.txt"));
+            let rsa = std::fs::read_to_string(&mirror)
+                .ok()
+                .and_then(|t| RecipientList::parse(&t).ok())
+                .map(|l| l.rsa_owners())
+                .unwrap_or_default();
+            if !rsa.is_empty() {
+                r.warn(format!(
+                    "{}; {POST_QUANTUM_HINT}",
+                    rsa_note(&format!("scope {scope}'s files"), &rsa)
+                ));
+            }
         }
     }
 

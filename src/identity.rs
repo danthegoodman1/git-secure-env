@@ -1,11 +1,13 @@
 //! Private keys on this machine.
 //!
 //! gse tries, in order: `GSE_IDENTITY` (key text, for CI), `GSE_IDENTITY_FILE`,
-//! `~/.config/gse/identity.txt`, and each `~/.ssh` key pair whose public half
-//! matches a file's recipients. SSH keys load lazily, so gse asks for a
+//! `~/.config/gse/identity.txt`, and each `~/.ssh` RSA key pair whose public
+//! half matches a file's recipients. gse identities are post-quantum age keys
+//! (`AGE-SECRET-KEY-PQ-1…`). SSH keys load lazily, so gse asks for a
 //! passphrase only for a file that key can open.
 
 use crate::config;
+use crate::recipients::KEY_TYPES;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -14,9 +16,9 @@ use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+/// An `~/.ssh` RSA key pair.
 pub struct SshKey {
     pub path: PathBuf,
-    pub kind: String,
     pub tag: [u8; 4],
     loaded: OnceCell<Option<age::ssh::Identity>>,
 }
@@ -29,7 +31,7 @@ impl SshKey {
 
 #[derive(Default)]
 pub struct Identities {
-    pub native: Vec<age::x25519::Identity>,
+    pub native: Vec<age::pq::Identity>,
     pub ssh_inline: Vec<age::ssh::Identity>,
     pub ssh: Vec<SshKey>,
     /// Where each identity came from, for `gse doctor`.
@@ -87,32 +89,52 @@ impl Identities {
     fn add_text(&mut self, text: &str, source: &str) -> Result<()> {
         if text.contains("-----BEGIN") {
             let id = age::ssh::Identity::from_buffer(text.as_bytes(), Some(source.to_string()))?;
-            match id {
-                age::ssh::Identity::Unencrypted(_) => self.ssh_inline.push(id),
-                _ => bail!("{source} holds an encrypted or unsupported SSH key"),
+            if !matches!(id, age::ssh::Identity::Unencrypted(_)) {
+                bail!("{source} holds an encrypted or unsupported SSH key");
             }
+            if !is_rsa_identity(&id) {
+                bail!("{source} holds an SSH key other than ssh-rsa; {KEY_TYPES}");
+            }
+            self.ssh_inline.push(id);
             self.sources.push(source.to_string());
             return Ok(());
         }
         let mut found = false;
         for line in text.lines().map(str::trim) {
             if line.starts_with("AGE-SECRET-KEY-") {
-                let id = age::x25519::Identity::from_str(line)
-                    .map_err(|e| anyhow!("invalid age secret key in {source}: {e}"))?;
-                self.native.push(id);
+                self.native.push(parse_line(line, source)?);
                 found = true;
             }
         }
         if !found {
-            bail!("{source} holds no AGE-SECRET-KEY line");
+            bail!("{source} holds no AGE-SECRET-KEY-PQ- line");
         }
         self.sources.push(source.to_string());
         Ok(())
     }
 }
 
+#[allow(deprecated)] // age deprecates SSH recipients; gse keeps ssh-rsa on purpose.
+fn is_rsa_identity(id: &age::ssh::Identity) -> bool {
+    matches!(
+        age::ssh::Recipient::try_from(id.clone()),
+        Ok(age::ssh::Recipient::SshRsa(..))
+    )
+}
+
+fn parse_line(line: &str, source: &str) -> Result<age::pq::Identity> {
+    if !line.starts_with("AGE-SECRET-KEY-PQ-") {
+        bail!(
+            "{source} holds an X25519 age key; gse uses post-quantum keys. \
+             `gse keygen --force` replaces your identity, and `gse grant --new-key` makes a CI key."
+        );
+    }
+    age::pq::Identity::from_str(line)
+        .map_err(|e| anyhow!("invalid age secret key in {source}: {e}"))
+}
+
 /// Reads the gse identity file and returns its key.
-pub fn load_own() -> Result<Option<age::x25519::Identity>> {
+pub fn load_own() -> Result<Option<age::pq::Identity>> {
     let path = config::identity_path()?;
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(None);
@@ -122,16 +144,16 @@ pub fn load_own() -> Result<Option<age::x25519::Identity>> {
         .with_context(|| format!("cannot parse {}", path.display()))
 }
 
-pub fn parse_secret(text: &str) -> Result<age::x25519::Identity> {
+pub fn parse_secret(text: &str) -> Result<age::pq::Identity> {
     let line = text
         .lines()
         .map(str::trim)
         .find(|l| l.starts_with("AGE-SECRET-KEY-"))
-        .ok_or_else(|| anyhow!("no AGE-SECRET-KEY line"))?;
-    age::x25519::Identity::from_str(line).map_err(|e| anyhow!("invalid age secret key: {e}"))
+        .ok_or_else(|| anyhow!("no AGE-SECRET-KEY-PQ- line"))?;
+    parse_line(line, "the identity")
 }
 
-/// The 4-byte tag age puts in `ssh-ed25519` and `ssh-rsa` stanzas.
+/// The 4-byte tag age puts in `ssh-rsa` stanzas.
 pub fn ssh_tag(wire: &[u8]) -> [u8; 4] {
     let digest = Sha256::digest(wire);
     [digest[0], digest[1], digest[2], digest[3]]
@@ -162,7 +184,7 @@ fn discover_ssh(dir: &Path) -> Vec<SshKey> {
         let (Some(kind), Some(b64)) = (fields.next(), fields.next()) else {
             continue;
         };
-        if kind != "ssh-ed25519" && kind != "ssh-rsa" {
+        if kind != "ssh-rsa" {
             continue;
         }
         let Ok(wire) = STANDARD.decode(b64) else {
@@ -170,7 +192,6 @@ fn discover_ssh(dir: &Path) -> Vec<SshKey> {
         };
         keys.push(SshKey {
             path: private,
-            kind: kind.to_string(),
             tag: ssh_tag(&wire),
             loaded: OnceCell::new(),
         });
@@ -205,5 +226,26 @@ fn load_ssh(path: &Path) -> Option<age::ssh::Identity> {
             }
         }
         age::ssh::Identity::Unsupported(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use age::secrecy::ExposeSecret;
+
+    #[test]
+    fn takes_post_quantum_identities() {
+        let id = age::pq::Identity::generate();
+        let text = format!("# comment\n{}\n", id.to_string().expose_secret());
+        let back = parse_secret(&text).unwrap();
+        assert_eq!(back.to_public(), id.to_public());
+
+        #[allow(deprecated)]
+        let old = age::x25519::Identity::generate();
+        let Err(err) = parse_secret(old.to_string().expose_secret()) else {
+            panic!("parsed an X25519 identity");
+        };
+        assert!(format!("{err:#}").contains("X25519"), "{err:#}");
     }
 }

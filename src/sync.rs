@@ -10,7 +10,7 @@ use crate::crypto::{self, Decrypted};
 use crate::git::Repo;
 use crate::identity::{self, Identities};
 use crate::merge;
-use crate::recipients::{Owner, OwnerKind, RecipientList};
+use crate::recipients::{Owner, OwnerKind, RecipientList, rsa_note};
 use crate::state::State;
 use crate::ui;
 use crate::util::{has_conflict_markers, read_opt, write_file, write_private};
@@ -124,6 +124,21 @@ pub fn personal_recipients(handle: &str) -> Result<RecipientList> {
     Ok(list)
 }
 
+/// The shared scope directories under `.gse/shared/`.
+pub fn shared_scopes(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join(".gse/shared")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| config::valid_name(n))
+        .collect();
+    names.sort();
+    names
+}
+
 pub fn load_me() -> Result<Option<Me>> {
     let Some(global) = GlobalConfig::load()? else {
         return Ok(None);
@@ -230,17 +245,7 @@ impl Ctx {
     }
 
     pub fn shared_scopes(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(self.abs(".gse/shared")) else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| config::valid_name(n))
-            .collect();
-        names.sort();
-        names
+        shared_scopes(&self.repo.root)
     }
 
     /// Every file gse syncs here: plaintext files matching a rule, plus
@@ -821,8 +826,21 @@ impl Ctx {
         for (plain, scope, state) in rows {
             println!("{plain:<w0$}  {scope:<w1$}  {state}");
         }
+        if let Some(me) = &self.me {
+            let rsa = me.personal.rsa_owners();
+            if !rsa.is_empty() {
+                println!("note: {}", rsa_note("your personal files", &rsa));
+            }
+        }
         for scope in self.shared_scopes() {
             if let ScopeInfo::Member(list) = self.scope_info(&scope) {
+                let rsa = list.rsa_owners();
+                if !rsa.is_empty() {
+                    println!(
+                        "note: {}",
+                        rsa_note(&format!("scope {scope}'s files"), &rsa)
+                    );
+                }
                 let mirror = self.abs(&format!(".gse/shared/{scope}/recipients.txt"));
                 let drifted = std::fs::read_to_string(&mirror)
                     .ok()

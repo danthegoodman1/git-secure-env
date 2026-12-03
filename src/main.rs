@@ -59,7 +59,7 @@ enum Cmd {
         /// Your directory name in .gse/users/ (default: $USER)
         #[arg(long)]
         handle: Option<String>,
-        /// Also encrypt personal files to this GitHub user's SSH keys
+        /// Also encrypt personal files to this GitHub user's ssh-rsa keys
         #[arg(long)]
         github: Option<String>,
         /// Import an identity from a file (or `-` for stdin) instead of generating one
@@ -99,18 +99,18 @@ enum Cmd {
     /// Give GitHub users or keys access to a shared scope, or with
     /// `--scope user` add a key, such as another machine's, to your personal files
     Grant {
-        /// GitHub usernames whose SSH keys to add
+        /// GitHub usernames whose ssh-rsa keys to add
         users: Vec<String>,
         /// A shared scope, or `user` for your personal files
         #[arg(long)]
         scope: String,
-        /// A public key to add (age1… or ssh-ed25519/ssh-rsa)
+        /// A public key to add (age1pq1… or ssh-rsa)
         #[arg(long)]
         key: Option<String>,
         /// The owner name for --key, such as a person or a machine
         #[arg(long)]
         name: Option<String>,
-        /// Generate a key pair for this name (for CI) and print its secret key
+        /// Generate a post-quantum key pair for this name (for CI) and print its secret key
         #[arg(long, value_name = "NAME")]
         new_key: Option<String>,
     },

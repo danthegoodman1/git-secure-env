@@ -88,10 +88,10 @@ mod tests {
         let mut list = RecipientList::default();
         let mut o = Owner::new(OwnerKind::Key, "dan");
         o.keys
-            .push(age::x25519::Identity::generate().to_public().to_string());
+            .push(age::pq::Identity::generate().to_public().to_string());
         list.upsert(o);
         list.revoke_key(
-            &age::x25519::Identity::generate().to_public().to_string(),
+            &age::pq::Identity::generate().to_public().to_string(),
             "@key:old",
         );
         let data = wrap(&list, b"A=1\n# comment\n");

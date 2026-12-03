@@ -8,7 +8,8 @@
 use crate::config::{self, GlobalConfig, USER_SCOPE};
 use crate::crypto::{self, Decrypted};
 use crate::recipients::{
-    KeyCheck, Owner, OwnerKind, RecipientList, check_key, normalize_key, short,
+    KEY_TYPES, Owner, OwnerKind, POST_QUANTUM_HINT, RecipientList, check_key, is_rsa,
+    normalize_key, rsa_note, short,
 };
 use crate::sync::{Ctx, Scope, ScopeInfo, personal_recipients, walk_age};
 use crate::ui;
@@ -94,8 +95,8 @@ fn rewrite(
 fn checked_key(key: &str) -> Result<String> {
     let key = normalize_key(key);
     match check_key(&key) {
-        KeyCheck::Supported => Ok(key),
-        KeyCheck::Unsupported(why) | KeyCheck::Invalid(why) => bail!("cannot use that key: {why}"),
+        Ok(()) => Ok(key),
+        Err(why) => bail!("cannot use that key: {why}"),
     }
 }
 
@@ -118,14 +119,14 @@ pub fn grant(ctx: &Ctx, args: GrantArgs) -> Result<()> {
         let owner = github::owner(user)?;
         if owner.keys.is_empty() {
             bail!(
-                "{user} has no ssh-ed25519 or ssh-rsa keys on GitHub; add a gse key for them with \
-                 `gse grant --key <age1...> --name {user} --scope {}`",
+                "{user} has no ssh-rsa keys on GitHub. Ask them to run `gse keygen` and send you \
+                 the public key it prints, then run `gse grant --key <age1pq1...> --name {user} --scope {}`",
                 args.scope
             );
         }
         if !owner.unsupported.is_empty() {
-            ui::warn(format!(
-                "{user}: {} GitHub key(s) are types age cannot use; recorded as comments",
+            ui::info(format!(
+                "{user}: recorded {} other GitHub key(s) as comments; {KEY_TYPES}",
                 owner.unsupported.len()
             ));
         }
@@ -153,7 +154,7 @@ pub fn grant(ctx: &Ctx, args: GrantArgs) -> Result<()> {
     let mut secret = None;
     if let Some(name) = &args.new_key {
         checked_name(name)?;
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         let mut owner = Owner::new(OwnerKind::Key, name);
         owner.note = Some(format!("added {}", crate::util::today()));
         owner.keys.push(id.to_public().to_string());
@@ -164,12 +165,24 @@ pub fn grant(ctx: &Ctx, args: GrantArgs) -> Result<()> {
     for line in before.changes(&list) {
         ui::info(format!("scope {}: {line}", args.scope));
     }
+    let old_rsa = before.rsa_owners();
+    let new_rsa: Vec<String> = list
+        .rsa_owners()
+        .into_iter()
+        .filter(|o| !old_rsa.contains(o))
+        .collect();
+    if !new_rsa.is_empty() {
+        ui::warn(format!(
+            "{}; {POST_QUANTUM_HINT}",
+            rsa_note(&format!("scope {}'s files", args.scope), &new_rsa)
+        ));
+    }
     ui::info("staged; commit to publish the change");
     print_secret(secret, args.new_key.as_deref());
     Ok(())
 }
 
-fn print_secret(secret: Option<age::x25519::Identity>, name: Option<&str>) {
+fn print_secret(secret: Option<age::pq::Identity>, name: Option<&str>) {
     use age::secrecy::ExposeSecret;
     if let Some(id) = secret {
         ui::info(format!(
@@ -257,7 +270,7 @@ pub fn grant_personal(ctx: Option<&Ctx>, args: GrantArgs) -> Result<()> {
     }
     let mut secret = None;
     if let Some(name) = &args.new_key {
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         added.push((id.to_public().to_string(), checked_name(name)?.to_string()));
         secret = Some(id);
     }
@@ -273,6 +286,14 @@ pub fn grant_personal(ctx: Option<&Ctx>, args: GrantArgs) -> Result<()> {
         }
     }
     save_personal(&local, &before)?;
+    let rsa: Vec<String> = added
+        .iter()
+        .filter(|(key, _)| is_rsa(key))
+        .map(|(_, name)| format!("@key:{name}"))
+        .collect();
+    if !rsa.is_empty() {
+        ui::warn(rsa_note("your personal files", &rsa));
+    }
     let regranted: Vec<String> = added.into_iter().map(|(k, _)| k).collect();
     match ctx {
         Some(ctx) => rewrite_personal(ctx, &local, &regranted)?,
