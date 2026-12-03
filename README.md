@@ -170,9 +170,17 @@ gse revoke bob --scope team         # re-encrypt without bob, then rotate the se
 ```
 
 Members decrypt with an `ssh-ed25519` or `ssh-rsa` private key file in
-`~/.ssh`. For a member whose keys live only in an agent (1Password,
-Secretive, a YubiKey), grant their gse key instead:
-`gse grant --key age1... --name alice --scope team`.
+`~/.ssh`. To grant a key directly, pass its public key to `--key` and name
+its owner:
+
+```sh
+gse grant --key "$(cat bob_id_ed25519.pub)" --name bob --scope team
+gse grant --key age1... --name carol --scope team
+```
+
+`--key` takes an `ssh-ed25519` or `ssh-rsa` public key, or a gse key
+(`age1...`). A member whose SSH keys live only in an agent (1Password,
+Secretive, a YubiKey) needs a gse key; `gse keygen` prints theirs.
 
 ### CI
 
