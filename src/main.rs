@@ -59,7 +59,7 @@ enum Cmd {
         /// Your directory name in .gse/users/ (default: $USER)
         #[arg(long)]
         handle: Option<String>,
-        /// Also encrypt personal files to this GitHub user's SSH keys
+        /// Also encrypt personal files to this GitHub user's ssh-rsa keys
         #[arg(long)]
         github: Option<String>,
         /// Import an identity from a file (or `-` for stdin) instead of generating one
@@ -96,30 +96,36 @@ enum Cmd {
         #[arg(short, long)]
         message: Option<String>,
     },
-    /// Give GitHub users or keys access to a shared scope
+    /// Give GitHub users or keys access to a shared scope, or with
+    /// `--scope user` add a key, such as another machine's, to your personal files
     Grant {
-        /// GitHub usernames whose SSH keys to add
+        /// GitHub usernames whose ssh-rsa keys to add
         users: Vec<String>,
+        /// A shared scope, or `user` for your personal files
         #[arg(long)]
         scope: String,
-        /// A public key to add (age1… or ssh-ed25519/ssh-rsa)
+        /// A public key to add (age1pq1… or ssh-rsa)
         #[arg(long)]
         key: Option<String>,
-        /// The owner name for --key
+        /// The owner name for --key, such as a person or a machine
         #[arg(long)]
         name: Option<String>,
-        /// Generate a key pair for this name (for CI) and print its secret key
+        /// Generate a post-quantum key pair for this name (for CI) and print its secret key
         #[arg(long, value_name = "NAME")]
         new_key: Option<String>,
     },
-    /// Remove an owner's keys from a shared scope
+    /// Remove an owner's keys from a shared scope, or with `--scope user`
+    /// from your personal files
     Revoke {
-        /// Owner name: a GitHub username or key name
+        /// Owner name (a GitHub username or key name), or with `--scope user`
+        /// also a public key
         name: String,
+        /// A shared scope, or `user` for your personal files
         #[arg(long)]
         scope: String,
     },
-    /// Re-fetch GitHub keys for shared scopes, or with --me your own
+    /// Re-fetch GitHub keys for shared scopes, or with --me update your own
+    /// key list from GitHub and from your personal files here
     Refresh {
         #[arg(long)]
         scope: Option<String>,
@@ -170,6 +176,14 @@ fn code(n: i32) -> ExitCode {
     ExitCode::from(u8::try_from(n.clamp(0, 255)).unwrap_or(1))
 }
 
+/// The current repository's gse context, when there is one.
+fn open_ctx() -> Result<Option<sync::Ctx>> {
+    match git::Repo::discover()? {
+        Some(repo) => sync::Ctx::open(repo),
+        None => Ok(None),
+    }
+}
+
 fn with_ctx<T>(f: impl FnOnce(&sync::Ctx) -> Result<T>) -> Result<T> {
     let repo = git::Repo::discover()?.context("run this inside a git repository")?;
     let ctx = sync::Ctx::open(repo)?
@@ -215,28 +229,34 @@ fn run(cli: Cli) -> Result<i32> {
             key,
             name,
             new_key,
-        } => with_ctx(|ctx| {
-            access::grant(
-                ctx,
-                access::GrantArgs {
-                    scope,
-                    users,
-                    key,
-                    name,
-                    new_key,
-                },
-            )
-        })
-        .map(|_| 0),
+        } => {
+            let args = access::GrantArgs {
+                scope,
+                users,
+                key,
+                name,
+                new_key,
+            };
+            if args.scope == config::USER_SCOPE {
+                access::grant_personal(open_ctx()?.as_ref(), args)?;
+            } else {
+                with_ctx(|ctx| access::grant(ctx, args))?;
+            }
+            Ok(0)
+        }
         Cmd::Revoke { name, scope } => {
-            with_ctx(|ctx| access::revoke(ctx, &scope, &name)).map(|_| 0)
+            if scope == config::USER_SCOPE {
+                access::revoke_personal(open_ctx()?.as_ref(), &name)?;
+            } else {
+                with_ctx(|ctx| access::revoke(ctx, &scope, &name))?;
+            }
+            Ok(0)
         }
         Cmd::Refresh { scope, me } => {
             if me {
-                access::refresh_me()?;
-                if let Some(repo) = git::Repo::discover()?
-                    && let Some(ctx) = sync::Ctx::open(repo)?
-                {
+                access::refresh_me(open_ctx()?.as_ref())?;
+                // Reopen so the sync encrypts to the updated list.
+                if let Some(ctx) = open_ctx()? {
                     ctx.sync()?;
                 }
                 return Ok(0);

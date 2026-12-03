@@ -3,7 +3,7 @@
 use crate::access::render_personal;
 use crate::config::{self, FileRule, GlobalConfig, RepoConfig, USER_SCOPE, compile_glob};
 use crate::git::Repo;
-use crate::recipients::{Owner, OwnerKind, RecipientList};
+use crate::recipients::{Owner, OwnerKind, rsa_note};
 use crate::sync::{Ctx, Scope, personal_recipients, walk_age};
 use crate::templates::{AGENTS_START, GITATTRIBUTES, GSE_README, upsert_agents_section};
 use crate::util::{write_file, write_private};
@@ -45,7 +45,14 @@ fn default_handle() -> String {
 pub fn keygen(args: KeygenArgs) -> Result<()> {
     use age::secrecy::ExposeSecret;
     let id_path = config::identity_path()?;
-    let existing = identity::load_own()?;
+    // --force and --import replace an identity gse cannot read, such as an
+    // X25519 key.
+    let existing = match identity::load_own() {
+        Ok(id) => id,
+        Err(_) if args.force || args.import.is_some() => None,
+        Err(e) => return Err(e),
+    };
+    let old_public = existing.as_ref().map(|id| id.to_public().to_string());
     let existing_cfg = GlobalConfig::load()?;
 
     let (id, fresh) = match (&args.import, existing) {
@@ -70,9 +77,9 @@ pub fn keygen(args: KeygenArgs) -> Result<()> {
             }
             (id, true)
         }
-        (None, Some(_)) if args.force => (age::x25519::Identity::generate(), true),
+        (None, Some(_)) if args.force => (age::pq::Identity::generate(), true),
         (None, Some(old)) => (old, false),
-        (None, None) => (age::x25519::Identity::generate(), true),
+        (None, None) => (age::pq::Identity::generate(), true),
     };
     let public = id.to_public().to_string();
 
@@ -106,19 +113,36 @@ pub fn keygen(args: KeygenArgs) -> Result<()> {
         )?;
     }
 
-    let mut list = if fresh {
-        RecipientList::default()
-    } else {
-        personal_recipients(&handle).unwrap_or_default()
+    // Keep the keys you added for other machines. A replaced identity's key is
+    // revoked, so your personal files drop it everywhere.
+    let mut list = personal_recipients(&handle).unwrap_or_default();
+    if let Some(old) = old_public.filter(|old| *old != public) {
+        let label = list
+            .label_of(&old)
+            .unwrap_or_else(|| format!("@key:{handle}"));
+        list.revoke_key(&old, &label);
+    }
+    list.unrevoke(&public);
+    list.remove_key(&public);
+    let mut own = match list
+        .owners
+        .iter()
+        .position(|o| o.kind == OwnerKind::Key && o.name == handle)
+    {
+        Some(i) => list.owners.remove(i),
+        None => Owner::new(OwnerKind::Key, &handle),
     };
-    list.owners
-        .retain(|o| !(o.kind == OwnerKind::Key && (o.keys.contains(&public) || o.name == handle)));
-    let mut own = Owner::new(OwnerKind::Key, &handle);
-    own.keys.push(public.clone());
+    own.keys.insert(0, public.clone());
     list.owners.insert(0, own);
     if let Some(user) = &github_user {
         match github::owner(user) {
-            Ok(owner) => list.upsert(owner),
+            Ok(owner) if owner.keys.is_empty() => ui::info(format!(
+                "{user} has no ssh-rsa keys on GitHub, so your personal files use your gse keys"
+            )),
+            Ok(owner) => {
+                ui::warn(rsa_note("your personal files", &[owner.label()]));
+                list.upsert(owner);
+            }
             Err(e) => ui::warn(format!("cannot fetch {user}'s GitHub keys: {e:#}")),
         }
     }

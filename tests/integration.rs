@@ -463,7 +463,7 @@ fn shared_scope_with_a_ci_key() {
         &["grant", "--new-key", "github-actions", "--scope", "ci"],
     );
     let secret = secret.trim().to_string();
-    assert!(secret.starts_with("AGE-SECRET-KEY-"), "{secret}");
+    assert!(secret.starts_with("AGE-SECRET-KEY-PQ-"), "{secret}");
     let mirror = read(&a.join(".gse/shared/ci/recipients.txt"));
     assert!(mirror.contains("# @key:github-actions"), "{mirror}");
     assert!(mirror.contains("# @key:dan"), "{mirror}");
@@ -640,7 +640,7 @@ fn a_taken_handle_is_refused() {
     let out = other.git_out(&o, &["commit", "-q", "-m", "x"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("belongs to someone else"),
+        String::from_utf8_lossy(&out.stderr).contains("your keys cannot open .gse/users/dan"),
         "{}",
         text(&out)
     );
@@ -667,8 +667,21 @@ fn ssh_keygen_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Creates an unencrypted SSH key pair in `dir` and returns its public key.
+fn ssh_keygen(dir: &Path, kind: &str) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(format!("id_{kind}"));
+    let out = Command::new("ssh-keygen")
+        .args(["-q", "-t", kind, "-N", "", "-C", "test", "-f"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    read(&path.with_file_name(format!("id_{kind}.pub")))
+}
+
 #[test]
-fn grant_a_github_user_who_decrypts_with_an_ssh_key() {
+fn grant_a_github_user_who_decrypts_with_an_rsa_key() {
     if !ssh_keygen_available() {
         eprintln!("skipping: ssh-keygen is not installed");
         return;
@@ -678,37 +691,59 @@ fn grant_a_github_user_who_decrypts_with_an_ssh_key() {
     laptop.setup();
     let a = start(&world, &laptop, "A=1\n");
 
+    // alice's GitHub account lists an ed25519 key, an RSA key, and an ECDSA
+    // key; gse encrypts to the RSA key alone.
     let alice = world.machine("alice", "alice");
     let ssh = alice.home.join(".ssh");
-    std::fs::create_dir_all(&ssh).unwrap();
-    let out = Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "alice@laptop", "-f"])
-        .arg(ssh.join("id_ed25519"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out));
-    let public = read(&ssh.join("id_ed25519.pub"));
+    let ed25519 = ssh_keygen(&ssh, "ed25519");
+    let rsa = ssh_keygen(&ssh, "rsa");
     write(
         &world.dir.path().join("github/alice.keys"),
         &format!(
-            "{}ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOx\n",
-            public
+            "{ed25519}{rsa}ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOx\n"
         ),
     );
+    let bob = world.machine("bob", "bob");
+    let bob_key = ssh_keygen(&bob.home.join(".ssh"), "ed25519");
+    write(&world.dir.path().join("github/bob.keys"), &bob_key);
 
     write(&a.join(".env.team"), "T=1\n");
     laptop.gse(&a, &["track", ".env.team", "--scope", "team"]);
-    laptop.gse(&a, &["grant", "alice", "--scope", "team"]);
-    let mirror = read(&a.join(".gse/shared/team/recipients.txt"));
-    assert!(mirror.contains("# @github:alice"), "{mirror}");
+    let out = laptop.gse_out(&a, &["grant", "bob", "--scope", "team"]);
+    assert!(!out.status.success());
     assert!(
-        mirror.contains("# unsupported by age: ecdsa-sha2-nistp256"),
+        stderr(&out).contains("bob has no ssh-rsa keys on GitHub"),
+        "{}",
+        text(&out)
+    );
+
+    let out = laptop.gse_out(&a, &["grant", "alice", "--scope", "team"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        stderr(&out)
+            .contains("RSA keys from @github:alice limit scope team's files to RSA strength"),
+        "{}",
+        text(&out)
+    );
+    let mirror = read(&a.join(".gse/shared/team/recipients.txt"));
+    let rsa_key: String = rsa.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    assert!(mirror.contains("# @github:alice (refreshed"), "{mirror}");
+    assert!(mirror.contains(&format!("\n{rsa_key}\n")), "{mirror}");
+    assert!(
+        mirror.contains("# unsupported by gse: ssh-ed25519"),
         "{mirror}"
     );
+    assert!(
+        mirror.contains("# unsupported by gse: ecdsa-sha2-nistp256"),
+        "{mirror}"
+    );
+    assert!(mirror.contains("\nage1pq1"), "{mirror}");
+    let status = laptop.gse(&a, &["status"]);
+    assert!(status.contains("RSA keys from @github:alice"), "{status}");
     laptop.git(&a, &["commit", "-q", "-m", "grant alice"]);
     laptop.git(&a, &["push", "-q", "origin", "main"]);
 
-    // alice has hooks but no gse identity: her SSH key opens the team scope.
+    // alice has hooks but no gse identity: her RSA key opens the team scope.
     alice.gse(&alice.root, &["install"]);
     let b = alice.clone(&world, "repo");
     assert_eq!(read(&b.join(".env.team")), "T=1\n");
@@ -773,7 +808,15 @@ fn hooks_run_the_installed_binary_then_fall_back_to_path() {
     let laptop = world.machine("laptop", "dan");
     let copy = laptop.root.join("opt/gse");
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::copy(gse_bin(), &copy).unwrap();
+    // `cp` writes the copy in its own process. A write handle held here could
+    // leak into another test's fork and make running the copy fail with
+    // "text file busy".
+    let out = Command::new("cp")
+        .arg(gse_bin())
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
     let out = laptop.run_raw(&copy, &laptop.root, &["install"], &[]);
     assert!(out.status.success(), "{}", text(&out));
     laptop.gse(&laptop.root, &["keygen", "--handle", "dan"]);
@@ -808,4 +851,114 @@ fn hooks_run_the_installed_binary_then_fall_back_to_path() {
     assert!(changed.contains(cipher), "{changed}");
     let doctor = String::from_utf8_lossy(&laptop.gse_out(&a, &["doctor"]).stdout).into_owned();
     assert!(doctor.contains("which is gone"), "{doctor}");
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn machines_with_their_own_keys_share_personal_files() {
+    let world = World::new();
+    let laptop = world.machine("laptop", "dan");
+    laptop.setup();
+    let a = start(&world, &laptop, "A=1\n");
+
+    // The desktop has a key of its own, so it cannot read dan's files yet.
+    let desktop = world.machine("desktop", "dan");
+    desktop.setup();
+    let b = desktop.clone(&world, "repo");
+    assert!(!b.join(".env.local").exists());
+
+    let key = desktop.public_key();
+    let refused = laptop.gse_out(&a, &["grant", "someone", "--scope", "user"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    let args = [
+        "grant", "--key", &key, "--name", "desktop", "--scope", "user",
+    ];
+    laptop.gse(&a, &args);
+    assert!(read(&laptop.home.join(".config/gse/recipients.txt")).contains(&key));
+    laptop.gse(&a, &["commit", "-m", "Add my desktop's key"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+
+    desktop.git(&b, &["pull", "-q", "--no-rebase"]);
+    assert_eq!(read(&b.join(".env.local")), "A=1\n");
+
+    // The desktop keeps the laptop's key, which its own list lacks.
+    write(&b.join(".env.local"), "A=2\n");
+    let out = desktop.gse_out(&b, &["commit", "-m", "desktop edit"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        stderr(&out).contains("this machine's list lacks"),
+        "{}",
+        text(&out)
+    );
+    desktop.git(&b, &["push", "-q", "origin", "main"]);
+    laptop.git(&a, &["pull", "-q", "--no-rebase"]);
+    assert_eq!(read(&a.join(".env.local")), "A=2\n");
+
+    desktop.gse(&b, &["refresh", "--me"]);
+    let list = read(&desktop.home.join(".config/gse/recipients.txt"));
+    assert!(list.contains(&laptop.public_key()), "{list}");
+    let out = desktop.gse_out(&b, &["sync"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!stderr(&out).contains("lacks"), "{}", text(&out));
+}
+
+#[test]
+fn a_revoked_personal_key_stays_off_on_every_machine() {
+    let world = World::new();
+    let laptop = world.machine("laptop", "dan");
+    laptop.setup();
+    let a = start(&world, &laptop, "A=1\n");
+    let desktop = world.machine("desktop", "dan");
+    desktop.setup();
+    let server = world.machine("server", "dan");
+    server.setup();
+    let server_key = server.public_key();
+    for (m, name) in [(&desktop, "desktop"), (&server, "server")] {
+        let key = m.public_key();
+        laptop.gse(
+            &a,
+            &["grant", "--key", &key, "--name", name, "--scope", "user"],
+        );
+    }
+    laptop.gse(&a, &["commit", "-m", "Add machines"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+
+    // The desktop adopts the full list, server key included.
+    let b = desktop.clone(&world, "repo");
+    assert_eq!(read(&b.join(".env.local")), "A=1\n");
+    desktop.gse(&b, &["refresh", "--me"]);
+    let desktop_list = desktop.home.join(".config/gse/recipients.txt");
+    assert!(read(&desktop_list).contains(&server_key));
+
+    // A machine cannot revoke its own key.
+    let own = desktop.gse_out(&b, &["revoke", "desktop", "--scope", "user"]);
+    assert!(!own.status.success(), "{}", text(&own));
+
+    let out = laptop.gse_out(&a, &["revoke", "server", "--scope", "user"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(stderr(&out).contains("rotate"), "{}", text(&out));
+    laptop.gse(&a, &["commit", "-m", "Revoke the server"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+
+    // The desktop's next commit leaves the server off, and its list drops it.
+    desktop.git(&b, &["pull", "-q", "--no-rebase"]);
+    write(&b.join(".env.local"), "A=2\n");
+    desktop.gse(&b, &["commit", "-m", "desktop edit"]);
+    let list = read(&desktop_list);
+    assert!(
+        list.contains(&format!("# revoked: {server_key} @key:server")),
+        "{list}"
+    );
+    assert!(!list.lines().any(|l| l == server_key), "{list}");
+    let mirror = read(&b.join(".gse/users/dan/recipients.txt"));
+    assert!(!mirror.lines().any(|l| l == server_key), "{mirror}");
+    desktop.git(&b, &["push", "-q", "origin", "main"]);
+
+    let s = server.clone(&world, "repo");
+    assert!(!s.join(".env.local").exists());
+    laptop.git(&a, &["pull", "-q", "--no-rebase"]);
+    assert_eq!(read(&a.join(".env.local")), "A=2\n");
 }

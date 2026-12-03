@@ -2,7 +2,9 @@
 //!
 //! On disk a list is a valid age recipients file. An owner line,
 //! `# @github:alice (refreshed 2026-11-24)`, starts a block, and the keys
-//! below it belong to that owner until the next owner line.
+//! below it belong to that owner until the next owner line. A personal list
+//! also records revoked keys as `# revoked: <key> @key:desktop` comments, so a
+//! key revoked on one machine stays off the files every machine encrypts.
 
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeSet;
@@ -62,18 +64,36 @@ impl Owner {
     }
 }
 
+/// A key revoked from a personal list, with the owner label it had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revoked {
+    pub key: String,
+    pub label: String,
+}
+
+impl Revoked {
+    /// The comment text, without its leading `# `.
+    pub fn line(&self) -> String {
+        format!("revoked: {} {}", self.key, self.label)
+    }
+
+    /// Parses `revoked: <key> @<kind>:<name>`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let rest = text.strip_prefix("revoked:")?.trim();
+        let (key, label) = rest.rsplit_once(" @")?;
+        let key = normalize_key(key);
+        let label = format!("@{label}");
+        (!key.is_empty() && Owner::parse_label(&label).is_some()).then_some(Self { key, label })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecipientList {
     pub owners: Vec<Owner>,
+    pub revoked: Vec<Revoked>,
 }
 
-pub enum KeyCheck {
-    Supported,
-    Unsupported(String),
-    Invalid(String),
-}
-
-/// `ssh-ed25519 AAAA… comment` becomes `ssh-ed25519 AAAA…`; age keys stay whole.
+/// `ssh-rsa AAAA… comment` becomes `ssh-rsa AAAA…`; age keys stay whole.
 pub fn normalize_key(line: &str) -> String {
     let mut fields = line.split_whitespace();
     match (fields.next(), fields.next()) {
@@ -92,34 +112,60 @@ pub fn short(key: &str) -> String {
     }
 }
 
-pub fn check_key(key: &str) -> KeyCheck {
-    use age::ssh::ParseRecipientKeyError as E;
-    if key.starts_with("age1") {
-        return match age::x25519::Recipient::from_str(key) {
-            Ok(_) => KeyCheck::Supported,
-            Err(e) => KeyCheck::Invalid(e.to_string()),
-        };
-    }
-    match age::ssh::Recipient::from_str(key) {
-        Ok(_) => KeyCheck::Supported,
-        Err(E::Unsupported(kind)) => KeyCheck::Unsupported(kind),
-        Err(E::Ignore) => KeyCheck::Unsupported(key.split(' ').next().unwrap_or("").into()),
-        Err(E::RsaModulusTooSmall) => KeyCheck::Unsupported("ssh-rsa under 2048 bits".into()),
-        Err(E::RsaModulusTooLarge) => KeyCheck::Unsupported("ssh-rsa over 16384 bits".into()),
-        Err(E::Invalid(msg)) => KeyCheck::Invalid(msg.to_string()),
-        Err(_) => KeyCheck::Invalid("unrecognized key".into()),
-    }
+/// The key types gse encrypts to, for messages.
+pub const KEY_TYPES: &str = "gse takes post-quantum age1pq1… keys and ssh-rsa keys";
+
+/// Checks that gse can encrypt to `key`, or says why it cannot.
+pub fn check_key(key: &str) -> Result<(), String> {
+    parse_recipient(key).map(drop)
 }
 
 pub fn to_recipient(key: &str) -> Result<Box<dyn age::Recipient>> {
+    parse_recipient(key).map_err(|why| anyhow!("cannot encrypt to {}: {why}", short(key)))
+}
+
+/// Says that RSA keys from `owners` limit `files` to RSA strength.
+pub fn rsa_note(files: &str, owners: &[String]) -> String {
+    format!(
+        "RSA keys from {} limit {files} to RSA strength",
+        owners.join(", ")
+    )
+}
+
+/// How to replace RSA keys, for warnings.
+pub const POST_QUANTUM_HINT: &str = "for post-quantum protection, grant their gse keys \
+     (`gse keygen` prints one) with --key and revoke the RSA owners";
+
+pub fn is_rsa(key: &str) -> bool {
+    key.starts_with("ssh-rsa ")
+}
+
+/// Parses a post-quantum age key or an ssh-rsa key. gse leaves out the
+/// 256-bit elliptic-curve types (X25519 age keys and ssh-ed25519) that age
+/// also supports, because quantum computers threaten them sooner than RSA.
+#[allow(deprecated)] // age deprecates SSH recipients; gse keeps ssh-rsa on purpose.
+fn parse_recipient(key: &str) -> Result<Box<dyn age::Recipient>, String> {
+    use age::ssh::ParseRecipientKeyError as E;
+    if key.starts_with("age1pq1") {
+        return age::pq::Recipient::from_str(key)
+            .map(|r| Box::new(r) as Box<dyn age::Recipient>)
+            .map_err(str::to_string);
+    }
     if key.starts_with("age1") {
-        let r = age::x25519::Recipient::from_str(key)
-            .map_err(|e| anyhow!("invalid age key {}: {e}", short(key)))?;
-        Ok(Box::new(r))
-    } else {
-        let r = age::ssh::Recipient::from_str(key)
-            .map_err(|e| anyhow!("unsupported key {}: {e:?}", short(key)))?;
-        Ok(Box::new(r))
+        return Err(format!("X25519 or plugin age key; {KEY_TYPES}"));
+    }
+    match age::ssh::Recipient::from_str(key) {
+        Ok(r @ age::ssh::Recipient::SshRsa(..)) => Ok(Box::new(r)),
+        Ok(_) => Err(format!("ssh-ed25519 key; {KEY_TYPES}")),
+        Err(E::Unsupported(kind)) => Err(format!("{kind} key; {KEY_TYPES}")),
+        Err(E::Ignore) => Err(format!(
+            "{} key; {KEY_TYPES}",
+            key.split(' ').next().unwrap_or("unknown")
+        )),
+        Err(E::RsaModulusTooSmall) => Err("ssh-rsa key under 2048 bits".into()),
+        Err(E::RsaModulusTooLarge) => Err("ssh-rsa key over 16384 bits".into()),
+        Err(E::Invalid(msg)) => Err(msg.to_string()),
+        Err(_) => Err("unrecognized key".into()),
     }
 }
 
@@ -145,19 +191,22 @@ impl RecipientList {
                     let mut owner = Owner::new(kind, &name);
                     owner.note = note;
                     list.owners.push(owner);
-                } else if let Some(key) = comment.strip_prefix("unsupported by age:")
+                } else if let Some(key) = comment.strip_prefix("unsupported by gse:")
                     && let Some(owner) = list.owners.last_mut()
                 {
                     owner.unsupported.push(normalize_key(key));
+                } else if comment.starts_with("revoked:") {
+                    let r = Revoked::parse(comment)
+                        .ok_or_else(|| anyhow!("line {}: invalid revoked key", i + 1))?;
+                    if !list.is_revoked(&r.key) {
+                        list.revoked.push(r);
+                    }
                 }
                 continue;
             }
             let key = normalize_key(line);
-            match check_key(&key) {
-                KeyCheck::Supported => {}
-                KeyCheck::Unsupported(why) | KeyCheck::Invalid(why) => {
-                    bail!("line {}: {} ({why})", i + 1, short(&key))
-                }
+            if let Err(why) = check_key(&key) {
+                bail!("line {}: {} ({why})", i + 1, short(&key));
             }
             if list.owners.is_empty() {
                 list.owners.push(Owner::new(OwnerKind::Key, "unnamed"));
@@ -191,7 +240,13 @@ impl RecipientList {
                 out.push('\n');
             }
             for key in &owner.unsupported {
-                out.push_str(&format!("# unsupported by age: {key}\n"));
+                out.push_str(&format!("# unsupported by gse: {key}\n"));
+            }
+        }
+        if !self.revoked.is_empty() {
+            out.push_str("\n# Revoked keys, kept off every file:\n");
+            for r in &self.revoked {
+                out.push_str(&format!("# {}\n", r.line()));
             }
         }
         out
@@ -207,8 +262,112 @@ impl RecipientList {
         self.keys().map(str::to_string).collect()
     }
 
+    /// Labels of owners with ssh-rsa keys. A file encrypted to an RSA key is
+    /// only as strong as RSA, even beside post-quantum keys.
+    pub fn rsa_owners(&self) -> Vec<String> {
+        self.owners
+            .iter()
+            .filter(|o| o.keys.iter().any(|k| is_rsa(k)))
+            .map(Owner::label)
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.keys().next().is_none()
+    }
+
+    pub fn revoked_set(&self) -> BTreeSet<String> {
+        self.revoked.iter().map(|r| r.key.clone()).collect()
+    }
+
+    pub fn is_revoked(&self, key: &str) -> bool {
+        self.revoked.iter().any(|r| r.key == key)
+    }
+
+    /// The label of the owner that holds `key`.
+    pub fn label_of(&self, key: &str) -> Option<String> {
+        self.owners
+            .iter()
+            .find(|o| o.keys.iter().any(|k| k == key))
+            .map(Owner::label)
+    }
+
+    /// Removes `key` from its owner, dropping an owner left with nothing.
+    pub fn remove_key(&mut self, key: &str) {
+        for owner in &mut self.owners {
+            owner.keys.retain(|k| k != key);
+        }
+        self.owners
+            .retain(|o| !o.keys.is_empty() || !o.unsupported.is_empty());
+    }
+
+    /// Removes `key` and records it as revoked under `label`.
+    pub fn revoke_key(&mut self, key: &str, label: &str) {
+        self.remove_key(key);
+        if !self.is_revoked(key) {
+            self.revoked.push(Revoked {
+                key: key.to_string(),
+                label: label.to_string(),
+            });
+        }
+    }
+
+    pub fn unrevoke(&mut self, key: &str) {
+        self.revoked.retain(|r| r.key != key);
+    }
+
+    /// Adds `key` to the owner with `kind` and `name`, creating the owner.
+    pub fn add_key(&mut self, kind: OwnerKind, name: &str, key: &str) {
+        if self.keys().any(|k| k == key) {
+            return;
+        }
+        match self
+            .owners
+            .iter_mut()
+            .find(|o| o.kind == kind && o.name == name)
+        {
+            Some(owner) => owner.keys.push(key.to_string()),
+            None => {
+                let mut owner = Owner::new(kind, name);
+                owner.keys.push(key.to_string());
+                self.owners.push(owner);
+            }
+        }
+    }
+
+    /// Every key and revocation in `lists`, minus the revoked keys. Owners
+    /// keep the order and labels of the first list that names them, and a key
+    /// stays with the first owner that lists it.
+    pub fn union(lists: &[&RecipientList]) -> RecipientList {
+        let mut out = RecipientList::default();
+        for list in lists {
+            for r in &list.revoked {
+                if !out.is_revoked(&r.key) {
+                    out.revoked.push(r.clone());
+                }
+            }
+        }
+        let mut seen = out.revoked_set();
+        for list in lists {
+            for owner in &list.owners {
+                let mut keys = Vec::new();
+                for key in &owner.keys {
+                    if seen.insert(key.clone()) {
+                        keys.push(key.clone());
+                    }
+                }
+                match out.owners.iter_mut().find(|o| o.label() == owner.label()) {
+                    Some(existing) => existing.keys.extend(keys),
+                    None if !keys.is_empty() || !owner.unsupported.is_empty() => {
+                        let mut kept = owner.clone();
+                        kept.keys = keys;
+                        out.owners.push(kept);
+                    }
+                    None => {}
+                }
+            }
+        }
+        out
     }
 
     fn pairs(&self) -> BTreeSet<(String, String)> {
@@ -297,18 +456,18 @@ impl RecipientList {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn key() -> String {
-        age::x25519::Identity::generate().to_public().to_string()
+        age::pq::Identity::generate().to_public().to_string()
     }
 
     #[test]
     fn parse_and_render_round_trip() {
         let (a, b) = (key(), key());
         let text = format!(
-            "# title\n\n# @github:alice (refreshed 2026-11-24)\n{a}\n# unsupported by age: ecdsa-sha2-nistp256 AAAA\n\n# @key:ci\n{b}\n"
+            "# title\n\n# @github:alice (refreshed 2026-11-24)\n{a}\n# unsupported by gse: ecdsa-sha2-nistp256 AAAA\n\n# @key:ci\n{b}\n"
         );
         let list = RecipientList::parse(&text).unwrap();
         assert_eq!(list.owners.len(), 2);
@@ -316,6 +475,30 @@ mod tests {
         assert_eq!(list.owners[0].unsupported.len(), 1);
         let again = RecipientList::parse(&list.render(&["title"])).unwrap();
         assert_eq!(again, list);
+    }
+
+    /// A 2048-bit RSA public key for tests.
+    pub const RSA_KEY: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDmoZuzb9J2lmErUv2YrZxEsOIlGvUqGmZmuswx9DBcKPl+k/UvVpS0hgLAvhPUB+h+fDramO1xS2OFdYImTsiJW6zvN3KhSMdXGWZq8Im/1Ma92JKsR56RS7Y143b60u9eGoYgXI/tuvqdvtv5c+8UlKpOEe2dudk5m0yyLqhOLT61o/neFQ8sDMhWhbvjZE9hb6ZeENwQLQx2ie+vt+H91M+X7NT3oMpS/s1Z3RUTHt/tnlWLiELNtPsQ9g1pECa8tKCvFLpWUtZ4rJ+mCXCfJMNKEjQ4yQPhSRN3iHjMp+0gf9/RcXQeLAYH8L3Jnf+YHbbNkEuVoAiGzyTL3NAN";
+
+    #[test]
+    fn takes_post_quantum_and_rsa_keys() {
+        assert!(check_key(&key()).is_ok());
+        assert!(check_key(RSA_KEY).is_ok());
+        #[allow(deprecated)]
+        let x25519 = age::x25519::Identity::generate().to_public().to_string();
+        assert!(check_key(&x25519).unwrap_err().contains("X25519"));
+        let ed25519 =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILyuxCAuJYYkbniaoE0mpdPJgOJ6ZSyGmPjfGu05cV9f";
+        assert!(check_key(ed25519).unwrap_err().contains("ssh-ed25519"));
+    }
+
+    #[test]
+    fn names_owners_with_rsa_keys() {
+        let mut list = RecipientList::default();
+        list.add_key(OwnerKind::Key, "dan", &key());
+        assert!(list.rsa_owners().is_empty());
+        list.add_key(OwnerKind::Github, "alice", RSA_KEY);
+        assert_eq!(list.rsa_owners(), ["@github:alice"]);
     }
 
     #[test]
@@ -347,6 +530,27 @@ mod tests {
         let keys = merged.key_set();
         assert!(keys.contains(&k1) && keys.contains(&k3) && keys.contains(&k4));
         assert!(!keys.contains(&k2));
+    }
+
+    #[test]
+    fn revoked_keys_round_trip_and_win_unions() {
+        let (k1, k2, k3) = (key(), key(), key());
+        let mut local = RecipientList::default();
+        local.add_key(OwnerKind::Key, "dan", &k1);
+        local.add_key(OwnerKind::Key, "desktop", &k2);
+        local.revoke_key(&k2, "@key:desktop");
+        assert_eq!(local.key_set().len(), 1);
+        let again = RecipientList::parse(&local.render(&["title"])).unwrap();
+        assert_eq!(again, local);
+
+        let mut embedded = RecipientList::default();
+        embedded.add_key(OwnerKind::Key, "dan", &k1);
+        embedded.add_key(OwnerKind::Key, "desktop", &k2);
+        embedded.add_key(OwnerKind::Key, "server", &k3);
+        let merged = RecipientList::union(&[&embedded, &local]);
+        assert_eq!(merged.key_set(), [k1.clone(), k3.clone()].into());
+        assert!(merged.is_revoked(&k2));
+        assert_eq!(merged.label_of(&k3).as_deref(), Some("@key:server"));
     }
 
     #[test]

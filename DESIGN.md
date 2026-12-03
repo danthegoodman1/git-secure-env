@@ -16,10 +16,10 @@ ones.
 - **Scope:** the owner of an encrypted copy. The `user` scope gives each
   developer a directory of their own; a shared scope (`team`, `ci`) has one
   directory and a recipient list.
-- **Recipient:** a public key that can decrypt a scope: an age X25519 key, an
-  `ssh-ed25519` key, or an `ssh-rsa` key.
-- **Identity:** a private key on this machine: the gse age key, an SSH key file,
-  or the `GSE_IDENTITY` environment variable in CI.
+- **Recipient:** a public key that can decrypt a scope: a post-quantum age key
+  (`age1pq1…`) or an `ssh-rsa` key.
+- **Identity:** a private key on this machine: the gse age key, an RSA key
+  file in `~/.ssh`, or the `GSE_IDENTITY` environment variable in CI.
 - **Stack:** an ordered list of plaintext files that `gse run` and
   `gse export` layer, with later files overriding earlier ones.
 
@@ -51,7 +51,7 @@ An encrypted copy lives at `.gse/<users/handle | shared/scope>/<repo-relative
 path>.age`. Nested paths handle monorepos.
 
 Encrypted files use the standard age format with ASCII armor, so
-`age -d -i <identity> <file>` decrypts them without gse.
+`age -d -i <identity> <file>` (age v1.3.0 or later) decrypts them without gse.
 
 ### Encrypted payload
 
@@ -60,14 +60,17 @@ header that gse strips on decrypt:
 
 ```
 # gse-recipients v1
-# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... @github:danthegoodman1
-# age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq @key:github-actions
+# age1pq1pf782h6fvedl4ynex5xq599a90ghn9nc4uhw29v7k6... @key:dan
+# ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB... @github:alice
+# age1pq1q8v5ksgp3xf7mzc4lzctw6a3djpe0ws2yfqkuvy8... @key:github-actions
 # gse-end
 API_URL=http://localhost:3000
 ...
 ```
 
 The header is dotenv comments, so `age -d` output still loads as an env file.
+A personal file's header also lists revoked keys, one
+`# revoked: <key> @key:<name>` line each (see [Recipient lists](#recipient-lists)).
 
 ### `.gse/config.toml`
 
@@ -102,27 +105,31 @@ warns when an earlier rule keeps a file in a different scope.
 
 ### `recipients.txt`
 
-A valid age recipients file (`age -R` accepts it). Owner comments group keys:
+A valid age recipients file. Owner comments group keys:
 
 ```
 # gse recipients for scope "team"
 
-# @github:danthegoodman1 (refreshed 2026-11-24)
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
-ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB...
-# unsupported by age: ecdsa-sha2-nistp256 AAAAE2VjZHNh...
+# @key:dan (added 2026-11-24)
+age1pq1pf782h6fvedl4ynex5xq599a90ghn9nc4uhw29v7k6...
 
 # @github:alice (refreshed 2026-11-24)
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB...
+# unsupported by gse: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+# unsupported by gse: ecdsa-sha2-nistp256 AAAAE2VjZHNh...
 
 # @key:github-actions (added 2026-11-24)
-age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq
+age1pq1q8v5ksgp3xf7mzc4lzctw6a3djpe0ws2yfqkuvy8...
 ```
+
+Post-quantum keys run to about 1,950 characters (shortened above), and each
+one adds about 4.5 KB to every file encrypted to it.
 
 An owner line has the form `# @<kind>:<name>`, where `kind` is `github` or
 `key`. Keys below it belong to that owner until the next owner line. gse
 records unsupported GitHub keys as comments so `gse refresh` reports only real
-changes.
+changes. Personal lists end with their revoked keys, as
+`# revoked: <key> @key:<name>` comments.
 
 `recipients.txt` mirrors the list embedded in the scope's ciphertexts (see
 [Recipient lists](#recipient-lists)). Editing it by hand changes nothing gse
@@ -165,7 +172,9 @@ pull, checkout, and rebase.
 - `gse sync` encrypts and stages changed env files. `gse commit` also commits
   them, which you need when an env file is the only change.
 - `gse run -- <cmd>` runs a command with the layered environment.
-- `gse --help` and `gse <command> --help` document every command.
+- `gse --help` and `gse <command> --help` document every command. The
+  [gse README](https://github.com/danthegoodman1/git-secure-env#readme) covers
+  installation, using several machines, and sharing with a team.
 
 ## Layout
 
@@ -189,7 +198,9 @@ The [README](README.md#set-up-with-an-agent) carries a prompt for users to
 paste into Claude or another coding agent on their own machine. It has the
 agent install gse after asking (the prebuilt binary, or `cargo install` when
 cargo is available), run `gse install` and `gse doctor`, import or create the
-identity without reading it, run `gse init`, and ask before committing.
+identity without reading it (on a second machine, either importing the
+identity or granting the new key from the first), run `gse init`, and ask
+before committing. It names the README as the reference for every step.
 
 ### `AGENTS.md` section
 
@@ -204,11 +215,12 @@ runs of `gse init` refresh it in place:
 This repo uses [git-secure-env](https://github.com/danthegoodman1/git-secure-env)
 (`gse`) to store env files encrypted in `.gse/`. Plaintext files such as
 `.env.local` stay gitignored; git hooks encrypt them on commit and decrypt them
-after pull, checkout, and rebase.
+after pull, checkout, and rebase. [gse's README](https://github.com/danthegoodman1/git-secure-env#readme)
+documents installation and every command.
 
 - Before working with env files, run `gse --version`. If gse is missing, ask
-  the user before installing it, then run `gse install`, `gse doctor`, and
-  `gse sync`.
+  the user before installing it as the README describes, then run
+  `gse install`, `gse doctor`, and `gse sync`.
 - Edit the plaintext env files; gse rewrites the `.age` files in `.gse/`.
 - When env files are the only change, commit with `gse commit`.
 - Keep secret values out of logs, commits, and chat.
@@ -235,7 +247,7 @@ it, and checks that the clone decrypts the same content.
 ```toml
 # ~/.config/gse/config.toml
 handle = "dan"                 # defaults to $USER; `gse keygen --handle` overrides
-github = "danthegoodman1"      # optional; adds your GitHub SSH keys as personal recipients
+github = "danthegoodman1"      # optional; adds your GitHub ssh-rsa keys as personal recipients
 ```
 
 Per-worktree state lives at `$(git rev-parse --git-path gse)`, so each worktree
@@ -256,22 +268,26 @@ gse stores the merge base as ciphertext, so `.git/` holds no extra plaintext.
 
 ### Personal identity
 
-`gse keygen` creates an age X25519 identity in `~/.config/gse/identity.txt`
-and writes `~/.config/gse/config.toml`. It prompts for a handle, defaulting to
+`gse keygen` creates a post-quantum age identity (`AGE-SECRET-KEY-PQ-1…`) in
+`~/.config/gse/identity.txt` and writes `~/.config/gse/config.toml`. It prompts for a handle, defaulting to
 `$USER`; `--handle` sets it directly. Handles match `[a-z0-9._-]+`.
 
 Run on a machine that already has an identity, `gse keygen --handle` or
 `--github` updates the configuration and keeps the key; `--force` replaces the
 key.
 
-Each person has one identity and copies it to each machine
-(`gse keygen --import <file|->`), the same way they would copy an SSH key, so
-every machine encrypts personal files to the same recipients. Back it up in a
-password manager: losing it loses every personal file.
+A person either copies one identity to each machine
+(`gse keygen --import <file|->`), the same way they would copy an SSH key, or
+gives each machine a key of its own and grants it from a machine that already
+has access (`gse grant --key <key> --name <machine> --scope user`). Back the
+identity up in a password manager: losing every key on your list loses your
+personal files.
 
-Personal recipients come from `~/.config/gse/recipients.txt`, which holds the
-identity's public key plus, when `github` is set, your GitHub SSH keys. Any
-machine with one of those SSH private keys can then decrypt your files.
+Personal recipients come from `~/.config/gse/recipients.txt`: the identity's
+public key, your GitHub `ssh-rsa` keys when `github` is set, and keys added with
+`gse grant --scope user`. Any machine with one of those private keys can
+decrypt your files. Replacing the identity (`--force`, or `--import` of a
+different key) revokes the old key.
 
 ### Identity discovery
 
@@ -280,7 +296,7 @@ To decrypt, gse tries these identities in order:
 1. `GSE_IDENTITY`: one or more secret keys in the variable's value (CI).
 2. `GSE_IDENTITY_FILE`: path to an identity file.
 3. `~/.config/gse/identity.txt`.
-4. Each `~/.ssh/*` private key whose `.pub` matches a recipient of the file.
+4. Each `~/.ssh/*` RSA private key whose `.pub` matches a recipient of the file.
 
 gse tries the keys that need no passphrase first. It loads an SSH key only
 when those fail and the key's tag matches a stanza in the file's header, so a
@@ -290,30 +306,58 @@ terminal; with none (GUI git clients), gse skips that key and warns.
 
 ### Key types
 
-age decrypts with `ssh-ed25519` and `ssh-rsa` private key files. It cannot use:
+gse encrypts to two key types:
 
-- ECDSA keys.
-- Keys held by an agent (1Password, Secretive, YubiKey `sk-` keys). The agent
-  protocol only signs; age needs the private key.
+- **Post-quantum age keys** (`age1pq1…`): hybrid ML-KEM-768 and X25519, from
+  `gse keygen` and `gse grant --new-key`. They protect committed ciphertexts
+  from an attacker who stores them now and decrypts them with a future quantum
+  computer.
+- **`ssh-rsa` keys**, so teammates can use the RSA keys on their GitHub
+  accounts and in `~/.ssh`.
 
-A person whose GitHub keys all fall in those groups needs a gse age key added
-with `gse grant --key`. Hardware-backed keys come later through age plugins
+gse leaves out the 256-bit elliptic-curve keys age also supports (X25519
+`age1…` keys and `ssh-ed25519`), because
+[recent research](https://words.filippo.io/nsa-advisory/) suggests quantum
+computers will break them before RSA. It records them, and other unusable
+GitHub keys such as ECDSA, as `# unsupported by gse:` comments.
+
+age refuses to encrypt one file to both post-quantum and classical keys,
+because the file is then only as strong as its classical keys. gse allows the
+mix so a scope can hold RSA keys beside gse keys: `crypto::encrypt` strips
+age's recipient labels. `gse grant` warns when it adds an RSA key, and
+`gse status` and `gse doctor` name the owners of RSA keys in each scope.
+
+Keys held by an agent (1Password, Secretive, YubiKey `sk-` keys) cannot
+decrypt: the agent protocol only signs, and age needs the private key. Their
+owners need a gse key. Hardware-backed keys come later through age plugins
 (`age-plugin-yubikey`, `age-plugin-se`).
 
 ### Granting and revoking access
 
+- `gse grant --key <pubkey> --name <label> --scope team` adds a key directly:
+  a gse key (`age1pq1...`) or an `ssh-rsa` public key (a full `.pub` line
+  works; gse drops the comment).
 - `gse grant <github-user>... --scope team` fetches
-  `https://github.com/<user>.keys`, writes an owner block, re-encrypts every
-  file in the scope, and stages the changes.
-- `gse grant --key <pubkey> --name <label> --scope ci` adds a key directly:
-  an `ssh-ed25519` or `ssh-rsa` public key (a full `.pub` line works; gse
-  drops the comment), or a gse key (`age1...`).
-- `gse grant --new-key github-actions --scope ci` generates a key pair, adds
-  the public key, and prints the secret key once for a CI secret.
+  `https://github.com/<user>.keys`, writes an owner block with the `ssh-rsa`
+  keys, re-encrypts every file in the scope, and stages the changes.
+- `gse grant --new-key github-actions --scope ci` generates a post-quantum key
+  pair, adds the public key, and prints the secret key once for a CI secret.
 - `gse revoke <name> --scope team` removes the owner block and re-encrypts
   the scope.
-- `gse refresh [--scope team | --me]` re-fetches every `@github` owner, updates
-  the blocks, re-encrypts changed scopes, and reports added and removed keys.
+- `gse refresh [--scope team]` re-fetches every `@github` owner, updates the
+  blocks, re-encrypts changed scopes, and reports added and removed keys.
+
+With `--scope user` they change your personal list and rewrite your personal
+files in the current repository:
+
+- `gse grant --key <pubkey> --name desktop --scope user` adds a key, such as
+  another machine's. `--new-key <name>` works too.
+- `gse revoke <name|key> --scope user` removes a key and records it as
+  revoked. gse refuses to revoke a key this machine holds, which would lock it
+  out; revoke it from another machine.
+- `gse refresh --me` re-fetches your GitHub keys, revoking ones gone from
+  GitHub, and adds the keys and revocations on your personal files in the
+  current repository to this machine's list.
 
 A scope's recipient list lives inside its files, so changing access needs a
 scope with at least one file: `gse track .env.ci --scope ci`, then
@@ -335,12 +379,26 @@ who can already decrypt. gse takes it from inside the ciphertext:
   list, and each rewrites every file in the scope, which requires decrypting
   them. Someone who can push but cannot decrypt can edit `recipients.txt`, and
   hooks ignore the edit and warn that the mirror drifted.
-- **Personal scope:** hooks encrypt to `~/.config/gse/recipients.txt`. The
-  committed `users/<handle>/recipients.txt` shows others which keys can read
-  the directory and detects handle collisions: gse refuses to write into a user
-  directory whose embedded list excludes your key. If the embedded list holds
-  keys missing locally (you refreshed on another machine), hooks warn and
-  suggest `gse refresh --me`.
+- **Personal scope:** each machine keeps its own list in
+  `~/.config/gse/recipients.txt`. Hooks encrypt your personal files to the
+  union of the lists embedded in them and this machine's list, minus revoked
+  keys, so a machine whose list lacks a key you granted elsewhere keeps it on
+  the files. That machine warns when it re-encrypts a personal file, until
+  `gse refresh --me` adds the key to its list.
+- **Personal revocations:** a revoked key stays on every list as a
+  `# revoked:` line and off every file that carries the revocation. A machine
+  that reads a revocation copies it into its own list, so its other
+  repositories drop the key at their next commit. gse ignores a revocation of
+  a key this machine holds: a revoked machine cannot read the files that
+  revoke it, so only someone else could have written one.
+- **Spreading keys:** a key reaches a machine's own list only through
+  `gse grant` or `gse refresh --me`. A key slipped into one repository stays on
+  your files there until you revoke it, and cannot spread to your other
+  repositories by itself.
+- **Handle collisions:** gse refuses to write into a user directory it cannot
+  decrypt, and points to `gse grant --scope user` for your own other machines
+  and to `gse keygen --handle` for a taken handle. The committed
+  `users/<handle>/recipients.txt` shows others which keys can read it.
 - **Reporting:** inbound sync compares the embedded lists in the base and the
   pulled ciphertext and prints each added or removed key with the commit and
   author that changed it.
@@ -348,6 +406,8 @@ who can already decrypt. gse takes it from inside the ciphertext:
 Push access stays trusted, as it is for the rest of the repository. Someone with
 push access can still replace a ciphertext outright, wiping content they cannot
 read and listing their own key. Inbound sync reports that as a recipient change.
+In a personal directory, such a key stays until you revoke it, and gse warns
+about it whenever it re-encrypts one of your files.
 Verifying commit signatures on `.gse/` changes would close that gap and can come
 later.
 
@@ -441,7 +501,8 @@ line by line:
 
 When both sides changed the embedded recipient list (two members granted access to
 different people), the merged list applies both sides' additions and removals
-to the base list.
+to the base list. A personal file merges to the union of both sides' lists and
+this machine's list, minus revoked keys.
 
 `gse textconv` decrypts for `git diff` and `git log -p`. For files you cannot
 decrypt, it prints `<encrypted; not a recipient>`.
@@ -552,7 +613,7 @@ CI is a recipient like any other:
 
 ```
 gse track .env.ci --scope ci                    # the scope's first file
-gse grant --new-key github-actions --scope ci   # prints AGE-SECRET-KEY-1...
+gse grant --new-key github-actions --scope ci   # prints AGE-SECRET-KEY-PQ-1...
 ```
 
 Store the secret key as the `GSE_IDENTITY` repository secret, then:
@@ -573,14 +634,14 @@ in `.gse/config.toml`. CI needs no hooks: these commands read `.gse/` directly.
 | Command | Purpose |
 |---|---|
 | `gse install`, `gse uninstall` | Set up or remove global hooks and drivers |
-| `gse doctor` | Check git version, hooks, ignore rules, identities; run a round-trip self-test |
+| `gse doctor` | Check git version, hooks, ignore rules, identities, RSA keys; run a round-trip self-test |
 | `gse keygen [--handle h] [--github u] [--import f]` | Create or import the personal identity |
 | `gse init` | Create `.gse/`, track untracked `.env*` files and gitignore them, write `.gse/README.md` and the `AGENTS.md` section; re-run to refresh them and sync |
 | `gse track <glob> [--scope s]`, `gse untrack <glob>` | Edit tracked patterns |
-| `gse status` | Tracked files, scopes, pending changes, conflicts, recipient drift |
+| `gse status` | Tracked files, scopes, pending changes, conflicts, recipient drift, RSA keys |
 | `gse sync` | Inbound then outbound sync; stages `.gse/` changes |
 | `gse commit [-m msg]` | `gse sync`, then commit only `.gse/` |
-| `gse grant`, `gse revoke`, `gse refresh` | Manage shared-scope recipients |
+| `gse grant`, `gse revoke`, `gse refresh` | Manage shared-scope recipients and, with `--scope user` or `--me`, your personal list |
 | `gse run [--stack s] -- <cmd>` | Run a command with the layered environment |
 | `gse export [--stack s] [--format f]` | Print the layered environment |
 | `gse decrypt [--scope s]` | Write plaintext files (CI, recovery) |
@@ -592,14 +653,15 @@ in `.gse/config.toml`. CI needs no hooks: these commands read `.gse/` directly.
 
 ### Crates
 
-- `age` with `ssh` and `armor` features (pure Rust; `plugin` later)
+- `age` with `ssh` and `armor` features (pure Rust; `plugin` later), and
+  `age-core` for the recipient wrapper that allows mixed key types
 - `clap` (derive), `anyhow`
 - `serde`, `toml`
 - `globset` for tracked patterns
 - `diffy` for 3-way line merges with conflict markers
 - `ureq` with rustls for GitHub key fetches
 - `rpassword` for SSH key passphrases
-- `sha2`, `base64` to match SSH keys to age stanza tags
+- `sha2`, `base64` to match RSA keys to age stanza tags
 - Tests: `tempfile`
 
 File locking uses `std::fs::File::lock`.
@@ -610,8 +672,8 @@ File locking uses `std::fs::File::lock`.
 src/
   main.rs          CLI definition and dispatch
   config.rs        .gse/config.toml and ~/.config/gse/config.toml
-  recipients.rs    recipients.txt parsing and writing, owner blocks
-  identity.rs      identity discovery and lazy SSH keys
+  recipients.rs    recipients.txt parsing and writing, owner blocks, key types
+  identity.rs      identity discovery and lazy RSA keys
   crypto.rs        age encrypt/decrypt with armor
   payload.rs       embedded recipient header
   github.rs        github.com/<user>.keys fetch and filtering
@@ -633,7 +695,7 @@ Integration tests (`tests/integration.rs`) drive the real `git` binary in
 temporary directories. Each simulated machine has its own `HOME` and
 `GIT_CONFIG_GLOBAL`. Scenarios cover clones of one bare remote (one person on
 two machines, two people, CI) through commit, partial commit, pull (merge,
-rebase), conflicts, grants by GitHub username with SSH keys, CI keys,
+rebase), conflicts, grants by GitHub username with RSA keys, CI keys,
 revocation, `recipients.txt` edits by someone outside the scope, handle
 collisions, stacks, textconv, and the doctor self-test.
 

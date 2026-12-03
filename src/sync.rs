@@ -10,7 +10,7 @@ use crate::crypto::{self, Decrypted};
 use crate::git::Repo;
 use crate::identity::{self, Identities};
 use crate::merge;
-use crate::recipients::{Owner, OwnerKind, RecipientList};
+use crate::recipients::{Owner, OwnerKind, RecipientList, rsa_note};
 use crate::state::State;
 use crate::ui;
 use crate::util::{has_conflict_markers, read_opt, write_file, write_private};
@@ -101,6 +101,10 @@ pub struct Ctx {
     pub ids: Identities,
     pub state: State,
     scopes: RefCell<HashMap<String, ScopeInfo>>,
+    personal: RefCell<Option<RecipientList>>,
+    /// Keys on your personal files that this machine's list lacks, reported
+    /// once per run when gse encrypts one of them.
+    unknown_personal: RefCell<Option<Vec<String>>>,
 }
 
 /// The personal recipient list: `~/.config/gse/recipients.txt`, or the gse
@@ -120,6 +124,21 @@ pub fn personal_recipients(handle: &str) -> Result<RecipientList> {
     Ok(list)
 }
 
+/// The shared scope directories under `.gse/shared/`.
+pub fn shared_scopes(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join(".gse/shared")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| config::valid_name(n))
+        .collect();
+    names.sort();
+    names
+}
+
 pub fn load_me() -> Result<Option<Me>> {
     let Some(global) = GlobalConfig::load()? else {
         return Ok(None);
@@ -132,6 +151,17 @@ pub fn load_me() -> Result<Option<Me>> {
         handle: global.handle,
         personal,
     }))
+}
+
+/// What to do about a user directory this machine's keys cannot open.
+fn locked_out(scope: &Scope) -> String {
+    format!(
+        "your keys cannot open {}. If it holds your files from another machine, \
+         run `gse grant --key <this machine's key> --name <machine> --scope user` there \
+         (`gse keygen` prints the key here); otherwise pick another handle with \
+         `gse keygen --handle <name>`.",
+        scope.dir()
+    )
 }
 
 /// Repository-relative paths of the `.age` files under `rel`, sorted.
@@ -174,6 +204,8 @@ impl Ctx {
             ids,
             state,
             scopes: RefCell::new(HashMap::new()),
+            personal: RefCell::new(None),
+            unknown_personal: RefCell::new(None),
         }))
     }
 
@@ -213,17 +245,7 @@ impl Ctx {
     }
 
     pub fn shared_scopes(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(self.abs(".gse/shared")) else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| config::valid_name(n))
-            .collect();
-        names.sort();
-        names
+        shared_scopes(&self.repo.root)
     }
 
     /// Every file gse syncs here: plaintext files matching a rule, plus
@@ -287,12 +309,106 @@ impl Ctx {
         self.scopes.borrow_mut().remove(name);
     }
 
-    /// The list a file encrypts to: your personal list in your user directory;
+    pub fn forget_personal(&self) {
+        self.personal.borrow_mut().take();
+    }
+
+    /// The union of the lists inside your personal files here that this
+    /// machine can read, revoked keys included.
+    pub fn user_dir_list(&self) -> RecipientList {
+        let Some(me) = &self.me else {
+            return RecipientList::default();
+        };
+        let mut lists = Vec::new();
+        for file in walk_age(&self.repo.root, &Scope::User(me.handle.clone()).dir()) {
+            if let Some(bytes) = read_opt(&self.abs(&file))
+                && let Ok(Some(d)) = self.decrypt(&bytes)
+            {
+                lists.push(d.list);
+            }
+        }
+        RecipientList::union(&lists.iter().collect::<Vec<_>>())
+    }
+
+    /// The list your personal files here encrypt to: the keys already on them
+    /// plus this machine's list, minus revoked keys. The first call per run
+    /// copies the files' revocations into `~/.config/gse/recipients.txt`, so
+    /// this machine's other repositories drop those keys too.
+    pub fn personal_list(&self) -> Option<RecipientList> {
+        if let Some(list) = self.personal.borrow().as_ref() {
+            return Some(list.clone());
+        }
+        let me = self.me.as_ref()?;
+        let mut on_files = self.user_dir_list();
+        // A revocation of this machine's own key can only come from someone
+        // other than you: a revoked machine cannot read the files that say so.
+        let own = self.ids.public_keys();
+        on_files.revoked.retain(|r| !own.contains(&r.key));
+        self.adopt_revocations(&me.personal, &on_files);
+        let list = RecipientList::union(&[&on_files, &me.personal]);
+        let known = me.personal.key_set();
+        let unknown: Vec<String> = list
+            .owners
+            .iter()
+            .flat_map(|o| o.keys.iter().map(move |k| (k, o.label())))
+            .filter(|(k, _)| !known.contains(*k))
+            .map(|(k, label)| format!("{} {label}", crate::recipients::short(k)))
+            .collect();
+        *self.unknown_personal.borrow_mut() = Some(unknown);
+        *self.personal.borrow_mut() = Some(list.clone());
+        Some(list)
+    }
+
+    /// Warns, once, about keys on your personal files that this machine's
+    /// list lacks: a key you added on another machine, or one someone else
+    /// slipped in.
+    fn warn_unknown_personal(&self) {
+        let Some(unknown) = self.unknown_personal.borrow_mut().take() else {
+            return;
+        };
+        *self.unknown_personal.borrow_mut() = Some(Vec::new());
+        if !unknown.is_empty() {
+            ui::warn(format!(
+                "your personal files here also encrypt to keys this machine's list lacks: {}. \
+                 If you added them on another machine, run `gse refresh --me` here; \
+                 otherwise remove them with `gse revoke <name> --scope user`.",
+                unknown.join(", ")
+            ));
+        }
+    }
+
+    /// Records revocations found on your personal files in this machine's list.
+    fn adopt_revocations(&self, local: &RecipientList, on_files: &RecipientList) {
+        let mut updated = local.clone();
+        for r in &on_files.revoked {
+            if !updated.is_revoked(&r.key) {
+                if updated.key_set().contains(&r.key) {
+                    ui::info(format!(
+                        "removed {} {} from your personal key list: it was revoked on another machine",
+                        crate::recipients::short(&r.key),
+                        r.label
+                    ));
+                }
+                updated.revoke_key(&r.key, &r.label);
+            }
+        }
+        if updated == *local {
+            return;
+        }
+        let saved = config::personal_recipients_path().and_then(|path| {
+            write_file(&path, crate::access::render_personal(&updated).as_bytes())
+        });
+        if let Err(err) = saved {
+            ui::warn(format!("cannot update your personal key list: {err:#}"));
+        }
+    }
+
+    /// The list a file encrypts to: in your user directory, `personal_list`;
     /// in a shared scope, the list inside the file's current ciphertext, else
     /// the scope's, else (a new scope) your own keys.
     fn target_list(&self, e: &Entry, current: Option<&Decrypted>) -> Option<RecipientList> {
         match &e.scope {
-            Scope::User(_) => self.me.as_ref().map(|m| m.personal.clone()),
+            Scope::User(_) => self.personal_list(),
             Scope::Shared(name) => {
                 if let Some(d) = current
                     && !d.list.is_empty()
@@ -301,7 +417,11 @@ impl Ctx {
                 }
                 match self.scope_info(name) {
                     ScopeInfo::Member(list) => Some(list),
-                    ScopeInfo::Empty => self.me.as_ref().map(|m| m.personal.clone()),
+                    ScopeInfo::Empty => self.me.as_ref().map(|m| {
+                        let mut list = m.personal.clone();
+                        list.revoked.clear();
+                        list
+                    }),
                     ScopeInfo::Outsider => None,
                 }
             }
@@ -313,11 +433,18 @@ impl Ctx {
     }
 
     /// Writes a scope's `recipients.txt` mirror when it differs and stages it.
-    pub fn write_mirror(&self, scope: &Scope, list: &RecipientList) -> Result<()> {
+    /// `check_drift` warns when a shared scope's mirror held other keys, which
+    /// means someone edited it by hand.
+    pub fn write_mirror(
+        &self,
+        scope: &Scope,
+        list: &RecipientList,
+        check_drift: bool,
+    ) -> Result<()> {
         let rel = format!("{}/recipients.txt", scope.dir());
         let header: Vec<String> = match scope {
             Scope::User(h) => vec![
-                format!("Keys that can read .gse/users/{h}/ (from that person's ~/.config/gse/recipients.txt)."),
+                format!("Keys that can read .gse/users/{h}/. {h} changes them with gse grant and revoke --scope user."),
                 "A valid age recipients file. gse rewrites it; edits here change nothing gse encrypts to.".into(),
             ],
             Scope::Shared(s) => vec![
@@ -332,7 +459,8 @@ impl Ctx {
         if existing.as_deref() == Some(text.as_str()) {
             return Ok(());
         }
-        if let (Scope::Shared(_), Some(old)) = (scope, &existing)
+        if check_drift
+            && let (Scope::Shared(_), Some(old)) = (scope, &existing)
             && let Ok(old) = RecipientList::parse(old)
             && old.key_set() != list.key_set()
         {
@@ -383,28 +511,20 @@ impl Ctx {
         if target.is_empty() {
             return Ok(Outbound::NoRecipients);
         }
-        if let (Some(d), Some(c)) = (&current, &cipher) {
-            let same_content = d.content == plain;
-            let user = matches!(e.scope, Scope::User(_));
-            let missing_keys = user && !target.key_set().is_subset(&d.list.key_set());
-            if same_content && !missing_keys {
-                self.state.set_base(&e.cipher, c)?;
-                self.write_mirror(&e.scope, &target)?;
-                return Ok(Outbound::InSync);
-            }
-            if user && !d.list.key_set().is_subset(&target.key_set()) {
-                ui::warn(format!(
-                    "{} was encrypted to keys missing from your ~/.config/gse/recipients.txt; \
-                     re-encrypting drops them (run `gse refresh --me` if you added keys on another machine)",
-                    e.cipher
-                ));
-            }
+        if let (Some(d), Some(c)) = (&current, &cipher)
+            && d.content == plain
+            && d.list.key_set() == target.key_set()
+            && d.list.revoked_set() == target.revoked_set()
+        {
+            self.state.set_base(&e.cipher, c)?;
+            self.write_mirror(&e.scope, &target, true)?;
+            return Ok(Outbound::InSync);
         }
         let new = crypto::encrypt(&target, &plain)?;
         write_file(&cipher_path, &new)?;
         self.repo.add(std::slice::from_ref(&e.cipher))?;
         self.state.set_base(&e.cipher, &new)?;
-        self.write_mirror(&e.scope, &target)?;
+        self.write_mirror(&e.scope, &target, true)?;
         Ok(Outbound::Encrypted)
     }
 
@@ -465,15 +585,12 @@ impl Ctx {
         match o {
             Outbound::Encrypted => {
                 ui::info(format!("encrypted {} -> {}", e.plain, e.cipher));
-                if matches!(e.scope, Scope::Shared(_)) {
-                    self.warn_shared_personal_values(e);
+                match e.scope {
+                    Scope::Shared(_) => self.warn_shared_personal_values(e),
+                    Scope::User(_) => self.warn_unknown_personal(),
                 }
             }
-            Outbound::Collision => ui::warn(format!(
-                "{} belongs to someone else: your keys cannot open it. \
-                 Pick another handle with `gse keygen --handle <name>`.",
-                e.scope.dir()
-            )),
+            Outbound::Collision => ui::warn(locked_out(&e.scope)),
             Outbound::NotRecipient => {
                 if let Scope::Shared(s) = &e.scope {
                     ui::warn(format!(
@@ -502,10 +619,9 @@ impl Ctx {
                 "{} conflicts with incoming changes; resolve the markers, then run `gse sync`",
                 e.plain
             )),
-            Inbound::NotRecipient if matches!(e.scope, Scope::User(_)) => ui::warn(format!(
-                "{} belongs to someone else: your keys cannot open it",
-                e.scope.dir()
-            )),
+            Inbound::NotRecipient if matches!(e.scope, Scope::User(_)) => {
+                ui::warn(locked_out(&e.scope))
+            }
             _ => {}
         }
     }
@@ -710,8 +826,21 @@ impl Ctx {
         for (plain, scope, state) in rows {
             println!("{plain:<w0$}  {scope:<w1$}  {state}");
         }
+        if let Some(me) = &self.me {
+            let rsa = me.personal.rsa_owners();
+            if !rsa.is_empty() {
+                println!("note: {}", rsa_note("your personal files", &rsa));
+            }
+        }
         for scope in self.shared_scopes() {
             if let ScopeInfo::Member(list) = self.scope_info(&scope) {
+                let rsa = list.rsa_owners();
+                if !rsa.is_empty() {
+                    println!(
+                        "note: {}",
+                        rsa_note(&format!("scope {scope}'s files"), &rsa)
+                    );
+                }
                 let mirror = self.abs(&format!(".gse/shared/{scope}/recipients.txt"));
                 let drifted = std::fs::read_to_string(&mirror)
                     .ok()
