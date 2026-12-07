@@ -311,7 +311,7 @@ DATABASE_URL= #personal
 | Variable | Effect |
 | --- | --- |
 | `GSE_CONFIG_DIR` | Directory for your identity, handle, and personal recipients. Default: `$XDG_CONFIG_HOME/gse`, else `~/.config/gse` |
-| `GSE_IDENTITY` | Secret keys for CI, such as one from `gse grant --new-key` |
+| `GSE_IDENTITY` | Secret keys, such as one from `gse grant --new-key` |
 | `GSE_IDENTITY_FILE` | An identity file gse loads alongside your own |
 | `GSE_NO_SSH=1` | Leave `~/.ssh` RSA keys out |
 | `GSE_SKIP=1` | Skip gse's hooks for one command |
