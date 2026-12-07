@@ -306,6 +306,30 @@ DATABASE_URL= #personal
 
 `gse <command> --help` documents each one.
 
+### Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `GSE_CONFIG_DIR` | Directory for your identity, handle, and personal recipients. Default: `$XDG_CONFIG_HOME/gse`, else `~/.config/gse` |
+| `GSE_IDENTITY` | Secret keys for CI, such as one from `gse grant --new-key` |
+| `GSE_IDENTITY_FILE` | An identity file gse loads alongside your own |
+| `GSE_NO_SSH=1` | Leave `~/.ssh` RSA keys out |
+| `GSE_SKIP=1` | Skip gse's hooks for one command |
+| `GSE_GITHUB_URL` | Base URL for `<user>.keys`, such as a GitHub Enterprise host |
+| `GSE_NO_MODIFY_PATH=1` | The installer prints the PATH line instead of adding it |
+
+`GSE_CONFIG_DIR` gives you a second identity, for example to test as
+another member. Set it on every gse and git command that should use it,
+since hooks read it too:
+
+```sh
+GSE_CONFIG_DIR=~/.config/gse-alice gse keygen --handle alice
+GSE_CONFIG_DIR=~/.config/gse-alice GSE_NO_SSH=1 git pull
+```
+
+`gse install` records its global hook setup in the config directory, so run
+`gse install` and `gse uninstall` without `GSE_CONFIG_DIR`.
+
 ## How it works
 
 ### Hooks

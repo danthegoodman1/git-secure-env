@@ -292,7 +292,7 @@ it, and checks that the clone decrypts the same content.
 ## Machine layout
 
 ```
-~/.config/gse/                 # $XDG_CONFIG_HOME/gse when set, on macOS too
+~/.config/gse/                 # $GSE_CONFIG_DIR, else $XDG_CONFIG_HOME/gse, on macOS too
   config.toml                  # handle, optional GitHub username
   identity.txt                 # age secret key, mode 0600
   recipients.txt               # personal recipients (same format as above)
