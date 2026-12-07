@@ -1,6 +1,6 @@
 //! Private keys on this machine.
 //!
-//! gse tries, in order: `GSE_IDENTITY` (key text, for CI), `GSE_IDENTITY_FILE`,
+//! gse tries, in order: `GSE_IDENTITY` (key text), `GSE_IDENTITY_FILE`,
 //! `~/.config/gse/identity.txt`, and each `~/.ssh` RSA key pair whose public
 //! half matches a keyring's recipients. gse identities are post-quantum age
 //! keys (`AGE-SECRET-KEY-PQ-1…`). SSH keys load lazily, so gse asks for a
@@ -126,7 +126,7 @@ fn parse_line(line: &str, source: &str) -> Result<age::pq::Identity> {
     if !line.starts_with("AGE-SECRET-KEY-PQ-") {
         bail!(
             "{source} holds an X25519 age key; gse uses post-quantum keys. \
-             `gse keygen --force` replaces your identity, and `gse grant --new-key` makes a CI key."
+             `gse keygen --force` replaces your identity, and `gse grant --new-key` generates a new key pair."
         );
     }
     age::pq::Identity::from_str(line)

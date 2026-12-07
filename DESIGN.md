@@ -22,7 +22,7 @@ ones.
 - **Recipient:** a public key that can open a keyring: a post-quantum age key
   (`age1pq1…`) or an `ssh-rsa` key.
 - **Identity:** a private key on this machine: the gse age key, an RSA key
-  file in `~/.ssh`, or the `GSE_IDENTITY` environment variable in CI.
+  file in `~/.ssh`, or the `GSE_IDENTITY` environment variable.
 - **Stack:** an ordered list of plaintext files that `gse run` and
   `gse export` layer, with later files overriding earlier ones.
 
@@ -292,7 +292,7 @@ it, and checks that the clone decrypts the same content.
 ## Machine layout
 
 ```
-~/.config/gse/                 # $XDG_CONFIG_HOME/gse when set, on macOS too
+~/.config/gse/                 # $GSE_CONFIG_DIR, else $XDG_CONFIG_HOME/gse, on macOS too
   config.toml                  # handle, optional GitHub username
   identity.txt                 # age secret key, mode 0600
   recipients.txt               # personal recipients (same format as above)
@@ -349,7 +349,7 @@ different key) revokes the old key.
 
 To decrypt, gse tries these identities in order:
 
-1. `GSE_IDENTITY`: one or more secret keys in the variable's value (CI).
+1. `GSE_IDENTITY`: one or more secret keys in the variable's value.
 2. `GSE_IDENTITY_FILE`: path to an identity file.
 3. `~/.config/gse/identity.txt`.
 4. Each `~/.ssh/*` RSA private key whose `.pub` matches a recipient of the
@@ -403,7 +403,7 @@ owners need a gse key. Hardware-backed keys come later through age plugins
   `https://github.com/<user>.keys` and writes an owner block with the
   `ssh-rsa` keys.
 - `gse grant --new-key github-actions --scope ci` generates a post-quantum key
-  pair, adds the public key, and prints the secret key once for a CI secret.
+  pair, adds the public key, and prints the secret key once, for another machine or a CI secret.
 - `gse revoke <name> --scope team` removes the owner block.
 - `gse refresh [--scope team]` re-fetches every `@github` owner, updates the
   blocks, and reports added and removed keys.

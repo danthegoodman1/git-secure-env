@@ -111,7 +111,7 @@ enum Cmd {
         /// The owner name for --key, such as a person or a machine
         #[arg(long)]
         name: Option<String>,
-        /// Generate a post-quantum key pair for this name (for CI) and print its secret key
+        /// Generate a post-quantum key pair for this name and print its secret key
         #[arg(long, value_name = "NAME")]
         new_key: Option<String>,
     },
