@@ -3,10 +3,11 @@
 pub const REPO_URL: &str = "https://github.com/danthegoodman1/git-secure-env";
 
 pub const GITATTRIBUTES: &str = "\
-# Managed by gse: merge and diff encrypted env files through gse, and keep
-# LF line endings so checkouts never change the files' bytes.
-*.age text eol=lf merge=gse diff=gse
-recipients.txt text eol=lf
+# Managed by gse: merge and diff keyrings and encrypted env files through
+# gse, and keep LF line endings so checkouts never change the files' bytes.
+*.jsonl text eol=lf merge=gse diff=gse
+keyring.age text eol=lf merge=gse diff=gse
+recipients.txt text eol=lf merge=gse
 ";
 
 pub const GSE_README: &str = "\
@@ -20,8 +21,8 @@ pull, checkout, and rebase.
 
 ## Working here (humans and agents)
 
-- Edit the plaintext file (for example `.env.local`). gse rewrites the `.age`
-  files here.
+- Edit the plaintext file (for example `.env.local`). gse rewrites the
+  `.jsonl` files here.
 - Keep plaintext env files out of git; they are gitignored on purpose.
 - Keep secret values out of logs, commit messages, and chat transcripts.
 - `gse status` lists tracked files, their scopes, and pending changes.
@@ -37,10 +38,11 @@ pull, checkout, and rebase.
 - `config.toml`: which files gse tracks and the scope each belongs to.
 - `users/<handle>/`: one developer's personal files, readable only by them.
 - `shared/<scope>/`: files shared with a group, such as `team` or `ci`.
-- `*/recipients.txt`: public keys that can decrypt each scope, grouped by owner.
-
-The `.age` files use the standard [age](https://age-encryption.org) format, so
-`age -d -i <identity> <file>` also decrypts them.
+- `*/keyring.age`: each scope's keys, encrypted with
+  [age](https://age-encryption.org) to the scope's members.
+- `*/recipients.txt`: the members' public keys, grouped by owner.
+- `*.jsonl`: one encrypted env file each. Variable names stay readable, so
+  diffs show which variables changed; values and comments are encrypted.
 ";
 
 pub const AGENTS_START: &str = "<!-- gse:start (managed by `gse init`) -->";
@@ -60,7 +62,7 @@ documents installation and every command.
 - Before working with env files, run `gse --version`. If gse is missing, ask
   the user before installing it as the README describes, then run
   `gse install`, `gse doctor`, and `gse sync`.
-- Edit the plaintext env files; gse rewrites the `.age` files in `.gse/`.
+- Edit the plaintext env files; gse rewrites the encrypted files in `.gse/`.
 - When env files are the only change, commit with `gse commit`.
 - Keep secret values out of logs, commits, and chat.
 - More: `.gse/README.md` and `gse --help`.

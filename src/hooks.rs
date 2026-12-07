@@ -613,7 +613,7 @@ fn run_self_test() -> Result<()> {
         }
         git_in(&a, &["commit", "-q", "-m", "gse self-test"])?;
         let committed = git_in(&a, &["ls-files", ".gse/users"])?;
-        if !committed.lines().any(|l| l.ends_with(".env.local.age")) {
+        if !committed.lines().any(|l| l.ends_with(".env.local.jsonl")) {
             bail!("the commit holds no encrypted .env.local; is the pre-commit hook running?");
         }
         git_in(&a, &["push", "-q", "origin", "main"])?;

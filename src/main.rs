@@ -4,12 +4,13 @@ mod access;
 mod config;
 mod crypto;
 mod dotenv;
+mod envfile;
 mod git;
 mod github;
 mod hooks;
 mod identity;
+mod keyring;
 mod merge;
-mod payload;
 mod recipients;
 mod setup;
 mod state;
@@ -125,7 +126,7 @@ enum Cmd {
         scope: String,
     },
     /// Re-fetch GitHub keys for shared scopes, or with --me update your own
-    /// key list from GitHub and from your personal files here
+    /// key list from GitHub and from your personal keyring here
     Refresh {
         #[arg(long)]
         scope: Option<String>,
@@ -161,7 +162,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Git merge driver for .age files (plumbing)
+    /// Git merge driver for keyrings and encrypted env files (plumbing)
     MergeDriver {
         base: PathBuf,
         ours: PathBuf,

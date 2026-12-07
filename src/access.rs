@@ -1,19 +1,21 @@
 //! `gse grant`, `gse revoke`, and `gse refresh`: change who can read a scope.
 //!
-//! Each change rewrites every file in the scope, which requires decrypting
-//! them, so only a member can change a scope's recipients. With `--scope user`
-//! they change your personal key list, `~/.config/gse/recipients.txt`, and
-//! rewrite your personal files in the current repository.
+//! A scope's members live in its keyring, which only a member can decrypt, so
+//! only a member can change them. Adding members re-encrypts the keyring.
+//! Removing members also rotates the scope key and re-encrypts the scope's
+//! files under the new key. With `--scope user` they change your personal key
+//! list, `~/.config/gse/recipients.txt`, and your personal keyring in the
+//! current repository.
 
 use crate::config::{self, GlobalConfig, USER_SCOPE};
-use crate::crypto::{self, Decrypted};
+use crate::keyring::Keyring;
 use crate::recipients::{
     KEY_TYPES, Owner, OwnerKind, POST_QUANTUM_HINT, RecipientList, check_key, is_rsa,
     normalize_key, rsa_note, short,
 };
-use crate::sync::{Ctx, Scope, ScopeInfo, personal_recipients, walk_age};
+use crate::sync::{Access, Ctx, Scope, personal_recipients};
 use crate::ui;
-use crate::util::{read_opt, write_file};
+use crate::util::write_file;
 use crate::{github, identity};
 use anyhow::{Context, Result, bail};
 
@@ -38,57 +40,40 @@ fn check_scope(scope: &str) -> Result<()> {
     Ok(())
 }
 
-/// The scope's files, decrypted, and its current list.
-fn load_scope(ctx: &Ctx, scope: &str) -> Result<(Vec<(String, Decrypted)>, RecipientList)> {
-    let files = walk_age(&ctx.repo.root, &Scope::Shared(scope.to_string()).dir());
-    let mut decrypted = Vec::new();
-    for file in files {
-        let bytes = read_opt(&ctx.abs(&file)).with_context(|| format!("cannot read {file}"))?;
-        let d = ctx.decrypt(&bytes)?.with_context(|| {
-            format!("your keys cannot open {file}, so you cannot change scope {scope}")
-        })?;
-        decrypted.push((file, d));
+/// A shared scope's keyring. A scope without one starts with your own keys.
+fn load_scope(ctx: &Ctx, scope: &str, create: bool) -> Result<Keyring> {
+    match ctx.access(&Scope::Shared(scope.to_string()))? {
+        Access::Member(kr) => Ok(kr),
+        Access::Empty if create => {
+            let me = ctx
+                .me
+                .as_ref()
+                .context("no gse identity on this machine; run `gse keygen` first")?;
+            let mut list = me.personal.clone();
+            list.revoked.clear();
+            Ok(Keyring::new(list))
+        }
+        Access::Empty => bail!("scope {scope} has no members yet"),
+        Access::Outsider => bail!("your keys cannot open scope {scope}"),
     }
-    let list = match ctx.scope_info(scope) {
-        ScopeInfo::Member(list) => list,
-        // A scope's list lives inside its files, so a scope needs one first.
-        ScopeInfo::Empty => bail!(
-            "scope {scope} has no files yet. Track one into it first, for example \
-             `gse track .env.{scope} --scope {scope}`, then run this again."
-        ),
-        ScopeInfo::Outsider => bail!("your keys cannot open scope {scope}"),
-    };
-    Ok((decrypted, list))
 }
 
-/// Re-encrypts every file in the scope to `list` and stages the result.
-fn rewrite(
-    ctx: &Ctx,
-    scope: &Scope,
-    files: &[(String, Decrypted)],
-    list: &RecipientList,
-) -> Result<()> {
+/// Saves a scope's new member list and stages the result. Removing anyone
+/// rotates the scope key and re-encrypts the scope's files under it, so gse
+/// decrypts every file first.
+fn apply(ctx: &Ctx, scope: &Scope, mut kr: Keyring, list: RecipientList) -> Result<()> {
     if list.is_empty() {
         bail!("refusing to leave {} with no recipients", scope.dir());
     }
-    let mut staged = Vec::new();
-    for (file, d) in files {
-        let path = ctx.abs(file);
-        let old = read_opt(&path);
-        let new = crypto::encrypt(list, &d.content)?;
-        write_file(&path, &new)?;
-        if old.is_some() && ctx.state.base(file) == old {
-            ctx.state.set_base(file, &new)?;
-        }
-        staged.push(file.clone());
-    }
-    ctx.repo.add(&staged)?;
-    match scope {
-        Scope::Shared(name) => ctx.forget_scope(name),
-        Scope::User(_) => ctx.forget_personal(),
-    }
-    ctx.write_mirror(scope, list, false)?;
-    Ok(())
+    let removes = !kr.list.key_set().is_subset(&list.key_set());
+    let files = if removes {
+        ctx.open_scope(scope)?
+    } else {
+        Vec::new()
+    };
+    kr.set_list(list);
+    ctx.save_keyring(scope, &kr)?;
+    ctx.reseal(scope, files)
 }
 
 /// A public key from `--key`, normalized and checked.
@@ -113,7 +98,8 @@ pub fn grant(ctx: &Ctx, args: GrantArgs) -> Result<()> {
         bail!("name GitHub users, or pass --key or --new-key");
     }
     ctx.pull(true)?;
-    let (files, mut list) = load_scope(ctx, &args.scope)?;
+    let kr = load_scope(ctx, &args.scope, true)?;
+    let mut list = kr.list.clone();
     let before = list.clone();
     for user in &args.users {
         let owner = github::owner(user)?;
@@ -161,7 +147,7 @@ pub fn grant(ctx: &Ctx, args: GrantArgs) -> Result<()> {
         list.upsert(owner);
         secret = Some(id);
     }
-    rewrite(ctx, &Scope::Shared(args.scope.clone()), &files, &list)?;
+    apply(ctx, &Scope::Shared(args.scope.clone()), kr, list.clone())?;
     for line in before.changes(&list) {
         ui::info(format!("scope {}: {line}", args.scope));
     }
@@ -211,39 +197,34 @@ fn save_personal(list: &RecipientList, before: &RecipientList) -> Result<()> {
     Ok(())
 }
 
-/// Re-encrypts your personal files here to the keys already on them plus
-/// `local`, minus revoked keys. `regranted` keys lose their revocation.
-fn rewrite_personal(ctx: &Ctx, local: &RecipientList, regranted: &[String]) -> Result<()> {
+/// Updates your personal keyring here to the keys already on it plus
+/// `local`, minus revoked keys, re-encrypting your files when a key left.
+/// `regranted` keys lose their revocation.
+fn update_personal(ctx: &Ctx, local: &RecipientList, regranted: &[String]) -> Result<()> {
     let handle = &ctx
         .me
         .as_ref()
         .context("no gse identity on this machine; run `gse keygen` first")?
         .handle;
     let scope = Scope::User(handle.clone());
-    let mut files = Vec::new();
-    for file in walk_age(&ctx.repo.root, &scope.dir()) {
-        let bytes = read_opt(&ctx.abs(&file)).with_context(|| format!("cannot read {file}"))?;
-        let d = ctx
-            .decrypt(&bytes)?
-            .with_context(|| format!("your keys cannot open {file}"))?;
-        files.push((file, d));
+    match ctx.access(&scope)? {
+        Access::Outsider => bail!("your keys cannot open {}", scope.keyring()),
+        Access::Empty => return Ok(()),
+        Access::Member(_) => {}
     }
-    if files.is_empty() {
-        return Ok(());
+    let files = ctx.open_scope(&scope)?;
+    if ctx
+        .sync_personal_keyring(local, regranted, false)?
+        .is_some()
+    {
+        ctx.reseal(&scope, files)?;
+        ui::info("staged; commit to publish the change");
     }
-    let lists: Vec<&RecipientList> = files.iter().map(|(_, d)| &d.list).collect();
-    let mut on_files = RecipientList::union(&lists);
-    for key in regranted {
-        on_files.unrevoke(key);
-    }
-    let list = RecipientList::union(&[&on_files, local]);
-    rewrite(ctx, &scope, &files, &list)?;
-    ui::info("staged; commit to publish the change");
     Ok(())
 }
 
 /// `gse grant --scope user`: adds keys to your personal list and to your
-/// personal files here.
+/// personal keyring here.
 pub fn grant_personal(ctx: Option<&Ctx>, args: GrantArgs) -> Result<()> {
     if !args.users.is_empty() {
         bail!(
@@ -296,7 +277,7 @@ pub fn grant_personal(ctx: Option<&Ctx>, args: GrantArgs) -> Result<()> {
     }
     let regranted: Vec<String> = added.into_iter().map(|(k, _)| k).collect();
     match ctx {
-        Some(ctx) => rewrite_personal(ctx, &local, &regranted)?,
+        Some(ctx) => update_personal(ctx, &local, &regranted)?,
         None => ui::info("updated your personal key list"),
     }
     ui::info(
@@ -308,7 +289,7 @@ pub fn grant_personal(ctx: Option<&Ctx>, args: GrantArgs) -> Result<()> {
 }
 
 /// `gse revoke --scope user`: removes keys, by owner name or as a key, from
-/// your personal list and your personal files here, and records them as
+/// your personal list and your personal keyring here, and records them as
 /// revoked so your other machines drop them too.
 pub fn revoke_personal(ctx: Option<&Ctx>, name: &str) -> Result<()> {
     let handle = personal_handle()?;
@@ -317,8 +298,8 @@ pub fn revoke_personal(ctx: Option<&Ctx>, name: &str) -> Result<()> {
     }
     let mut local = personal_recipients(&handle)?;
     let before = local.clone();
-    let on_files = ctx.map(Ctx::user_dir_list).unwrap_or_default();
-    let view = RecipientList::union(&[&on_files, &local]);
+    let on_keyring = ctx.map(Ctx::user_dir_list).unwrap_or_default();
+    let view = RecipientList::union(&[&on_keyring, &local]);
     let as_key = normalize_key(name);
     let label = name.trim_start_matches('@');
     let mut matches: Vec<(String, String)> = view
@@ -348,7 +329,7 @@ pub fn revoke_personal(ctx: Option<&Ctx>, name: &str) -> Result<()> {
     for (key, label) in &matches {
         local.revoke_key(key, label);
     }
-    if RecipientList::union(&[&on_files, &local]).is_empty() {
+    if RecipientList::union(&[&on_keyring, &local]).is_empty() {
         bail!("refusing to leave your personal files with no keys");
     }
     save_personal(&local, &before)?;
@@ -358,7 +339,7 @@ pub fn revoke_personal(ctx: Option<&Ctx>, name: &str) -> Result<()> {
         }
     }
     if let Some(ctx) = ctx {
-        rewrite_personal(ctx, &local, &[])?;
+        update_personal(ctx, &local, &[])?;
     }
     ui::warn(format!(
         "{name} can still read every version already in git history: rotate the secrets in your personal files"
@@ -370,7 +351,8 @@ pub fn revoke_personal(ctx: Option<&Ctx>, name: &str) -> Result<()> {
 pub fn revoke(ctx: &Ctx, scope: &str, name: &str) -> Result<()> {
     check_scope(scope)?;
     ctx.pull(true)?;
-    let (files, mut list) = load_scope(ctx, scope)?;
+    let kr = load_scope(ctx, scope, false)?;
+    let mut list = kr.list.clone();
     let before = list.clone();
     if list.remove(name) == 0 {
         bail!("no owner named {name} in scope {scope}");
@@ -383,7 +365,7 @@ pub fn revoke(ctx: &Ctx, scope: &str, name: &str) -> Result<()> {
     if !mine.is_empty() && list.key_set().is_disjoint(&mine) {
         ui::warn(format!("this removes your own access to scope {scope}"));
     }
-    rewrite(ctx, &Scope::Shared(scope.to_string()), &files, &list)?;
+    apply(ctx, &Scope::Shared(scope.to_string()), kr, list.clone())?;
     for line in before.changes(&list) {
         ui::info(format!("scope {scope}: {line}"));
     }
@@ -398,7 +380,8 @@ pub fn revoke(ctx: &Ctx, scope: &str, name: &str) -> Result<()> {
 /// list changed.
 pub fn refresh_scope(ctx: &Ctx, scope: &str) -> Result<bool> {
     check_scope(scope)?;
-    let (files, mut list) = load_scope(ctx, scope)?;
+    let kr = load_scope(ctx, scope, false)?;
+    let mut list = kr.list.clone();
     let before = list.clone();
     let github: Vec<String> = list
         .owners
@@ -421,7 +404,7 @@ pub fn refresh_scope(ctx: &Ctx, scope: &str) -> Result<bool> {
         ui::info(format!("scope {scope}: no key changes"));
         return Ok(false);
     }
-    rewrite(ctx, &Scope::Shared(scope.to_string()), &files, &list)?;
+    apply(ctx, &Scope::Shared(scope.to_string()), kr, list)?;
     for line in &changes {
         ui::info(format!("scope {scope}: {line}"));
     }
@@ -434,7 +417,7 @@ pub fn refresh_scope(ctx: &Ctx, scope: &str) -> Result<bool> {
 }
 
 /// Updates `~/.config/gse/recipients.txt`: re-fetches your GitHub keys, and
-/// in a repository adds the keys and revocations on your personal files
+/// in a repository adds the keys and revocations on your personal keyring
 /// there, such as a key you granted on another machine.
 pub fn refresh_me(ctx: Option<&Ctx>) -> Result<()> {
     let global =
@@ -475,12 +458,12 @@ pub fn refresh_me(ctx: Option<&Ctx>) -> Result<()> {
         ),
     }
     if let Some(ctx) = ctx {
-        let on_files = ctx.user_dir_list();
+        let on_keyring = ctx.user_dir_list();
         let own = identity::Identities::load()?.public_keys();
-        for r in on_files.revoked.iter().filter(|r| !own.contains(&r.key)) {
+        for r in on_keyring.revoked.iter().filter(|r| !own.contains(&r.key)) {
             list.revoke_key(&r.key, &r.label);
         }
-        for owner in &on_files.owners {
+        for owner in &on_keyring.owners {
             for key in &owner.keys {
                 if !list.is_revoked(key) {
                     list.add_key(owner.kind, &owner.name, key);

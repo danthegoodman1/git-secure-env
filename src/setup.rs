@@ -4,7 +4,7 @@ use crate::access::render_personal;
 use crate::config::{self, FileRule, GlobalConfig, RepoConfig, USER_SCOPE, compile_glob};
 use crate::git::Repo;
 use crate::recipients::{Owner, OwnerKind, rsa_note};
-use crate::sync::{Ctx, Scope, personal_recipients, walk_age};
+use crate::sync::{Ctx, Scope, personal_recipients, walk_ciphers};
 use crate::templates::{AGENTS_START, GITATTRIBUTES, GSE_README, upsert_agents_section};
 use crate::util::{write_file, write_private};
 use crate::{github, identity, ui};
@@ -395,7 +395,7 @@ fn stale_copies(repo: &Repo, cfg: &RepoConfig, glob: &globset::GlobMatcher) -> R
     let matcher = cfg.matcher()?;
     let mut stale = Vec::new();
     for dir in [".gse/users", ".gse/shared"] {
-        for cipher in walk_age(&repo.root, dir) {
+        for cipher in walk_ciphers(&repo.root, dir) {
             let Some(e) = Ctx::entry_for_cipher(&cipher) else {
                 continue;
             };
@@ -528,7 +528,7 @@ pub fn decrypt(scope: Option<String>, force: bool) -> Result<()> {
         let Ok(cipher) = std::fs::read(ctx.abs(&e.cipher)) else {
             continue;
         };
-        let Some(d) = ctx.decrypt(&cipher)? else {
+        let Some(d) = ctx.decrypt(&e, &cipher)? else {
             continue;
         };
         ctx.write_plain(&e, &d.content)?;

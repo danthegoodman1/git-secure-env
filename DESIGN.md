@@ -1,8 +1,9 @@
 # git-secure-env (gse) design
 
-gse lets you commit `.env*` files to git encrypted. Plaintext files stay
-gitignored. Global git hooks encrypt them into `.gse/` on commit and decrypt
-them on pull, checkout, and rebase, merging when both sides changed.
+gse lets you commit `.env*` files to git with each value encrypted. Plaintext
+files stay gitignored. Global git hooks encrypt them into `.gse/` on commit
+and decrypt them on pull, checkout, and rebase, merging when both sides
+changed.
 
 Each developer gets a personal copy readable only by them, so everyone keeps
 their own `.env.local` without path conflicts. Shared scopes (`team`, `ci`, …)
@@ -15,8 +16,10 @@ ones.
   `.gse/config.toml`, such as `.env.local`.
 - **Scope:** the owner of an encrypted copy. The `user` scope gives each
   developer a directory of their own; a shared scope (`team`, `ci`) has one
-  directory and a recipient list.
-- **Recipient:** a public key that can decrypt a scope: a post-quantum age key
+  directory and a member list.
+- **Keyring:** a scope's member list and every symmetric key it has used,
+  encrypted with age to the members. The last key encrypts new values.
+- **Recipient:** a public key that can open a keyring: a post-quantum age key
   (`age1pq1…`) or an `ssh-rsa` key.
 - **Identity:** a private key on this machine: the gse age key, an RSA key
   file in `~/.ssh`, or the `GSE_IDENTITY` environment variable in CI.
@@ -32,45 +35,95 @@ ones.
   .gitattributes               # gse merge and diff drivers, LF endings
   users/
     dan/
+      keyring.age              # dan's keys, encrypted to his machines
       recipients.txt           # dan's public keys
-      .env.local.age
-      apps/web/.env.local.age
+      .env.local.jsonl
+      apps/web/.env.local.jsonl
     alice/
+      keyring.age
       recipients.txt
-      .env.local.age
+      .env.local.jsonl
   shared/
     team/
-      recipients.txt           # team members' keys
-      .env.age
+      keyring.age              # the team's keys, encrypted to its members
+      recipients.txt           # team members' public keys
+      .env.jsonl
     ci/
+      keyring.age
       recipients.txt           # CI key + maintainers
-      .env.ci.age
+      .env.ci.jsonl
 ```
 
 An encrypted copy lives at `.gse/<users/handle | shared/scope>/<repo-relative
-path>.age`. Nested paths handle monorepos.
+path>.jsonl`. Nested paths handle monorepos.
 
-Encrypted files use the standard age format with ASCII armor, so
-`age -d -i <identity> <file>` (age v1.3.0 or later) decrypts them without gse.
+### Keyrings
 
-### Encrypted payload
-
-Each ciphertext carries its recipient list inside the encryption, as a comment
-header that gse strips on decrypt:
+`keyring.age` is an age file with ASCII armor, encrypted to every member's
+key. Decrypted, it holds the scope's keys, oldest first, then the member list
+in `recipients.txt` format:
 
 ```
-# gse-recipients v1
-# age1pq1pf782h6fvedl4ynex5xq599a90ghn9nc4uhw29v7k6... @key:dan
-# ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB... @github:alice
-# age1pq1q8v5ksgp3xf7mzc4lzctw6a3djpe0ws2yfqkuvy8... @key:github-actions
-# gse-end
-API_URL=http://localhost:3000
-...
+gse-keyring v1
+key 3f9a0c71d2e4a5b6 <base64 of 32 random bytes>
+key 9b8e7d6c5b4a3f21 <base64 of 32 random bytes>
+
+# @key:dan (added 2026-11-24)
+age1pq1pf782h6fvedl4ynex5xq599a90ghn9nc4uhw29v7k6...
+
+# @github:alice (refreshed 2026-11-24)
+ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB...
 ```
 
-The header is dotenv comments, so `age -d` output still loads as an env file.
-A personal file's header also lists revoked keys, one
-`# revoked: <key> @key:<name>` line each (see [Recipient lists](#recipient-lists)).
+A key's id is the first 8 bytes of SHA-256 over `gse-key-id-v1\0` and the
+key, in hex. The last key encrypts new values. Earlier keys stay so every
+version in git history, and every branch, still decrypts. A personal keyring's
+list also carries revoked keys, one `# revoked: <key> @key:<name>` line each
+(see [Recipient lists](#recipient-lists)).
+
+Each post-quantum member adds about 5 KB to the keyring, which changes only
+when the members do.
+
+### Encrypted env files
+
+Each `.jsonl` file is [JSON Lines](https://jsonlines.org): a header, then one
+line per item of the plaintext.
+
+```
+{"gse":1,"scope":"shared/team","path":".env","key":"9b8e7d6c5b4a3f21"}
+["#","X46tYF0qS28RWCc6Ppn2hVWke1zU4NDy/igFxpHEDUexwgKMbzEDb+vLLEGqErSP6iFa1pMrLOo"]
+["STRIPE_KEY","RQzRxQ2XNIEaSa5AFjD+VmIREyBpNUanMxWqAA5POzZIChFzst2zMa5AWlzE/7AFV5C9NuSEw3+R…"]
+[]
+["DEBUG","qcOWo0oeFXmzjx7fN4AC2tWk5u3dNJOi0+OWKxlxfLmcCTErGUjsILGJL+CquKHQuMRihNT0+Zc…"]
+```
+
+- The header names the scope, the plaintext path, and the key id. A merge can
+  write an id that joins two with `+` (see [Merge driver](#merge-driver)).
+  `"newline":false` marks a plaintext without a final newline.
+- `[]` is an empty line, and `["<whitespace>"]` a whitespace-only line, stored
+  as is.
+- `[name, sealed]` is any other item: `name` is the variable an assignment
+  sets, or `#` for a comment or any line that sets nothing. `sealed` encrypts
+  the item's exact text, including `export`, quotes, inline comments, and the
+  lines a quoted value continues onto.
+
+Decrypting joins the items with `\n`, so the plaintext round-trips byte for
+byte. gse groups lines with the same parser `gse run` uses.
+
+`sealed` is base64 (no padding) of a 24-byte random nonce and the
+XChaCha20-Poly1305 ciphertext. The plaintext is padded to a multiple of 16
+bytes (a `0x80` byte, then zeros), so lengths show only roughly. The
+associated data is `gse-env v1\0<scope>\0<path>\0<name>`, which binds each
+value to its scope, file, and variable: a value moved elsewhere fails to
+decrypt.
+
+Re-encrypting keeps the ciphertext of every item whose name and text are
+unchanged, so a diff shows exactly which variables changed. A new key
+re-encrypts every item.
+
+JSON Lines keeps each item on its own line with no trailing commas, so adding
+a variable at the end changes only that line, and git's own line merge works
+on clones without gse.
 
 ### `.gse/config.toml`
 
@@ -101,14 +154,16 @@ ci = [".env", ".env.ci"]
 `[[file]]` decides a file's scope. `user` is a reserved scope name.
 `gse track` and `gse untrack` edit this file. Moving a pattern to another
 scope with `gse track` removes its copies from the old scope, and `gse track`
-warns when an earlier rule keeps a file in a different scope.
+warns when an earlier rule keeps a file in a different scope. gse parses
+tracked files as dotenv.
 
 ### `recipients.txt`
 
 A valid age recipients file. Owner comments group keys:
 
 ```
-# gse recipients for scope "team"
+# Keys that can read .gse/shared/team/. Change them with gse grant, revoke, and refresh.
+# A valid age recipients file. gse rewrites it from keyring.age; edits here change nothing.
 
 # @key:dan (added 2026-11-24)
 age1pq1pf782h6fvedl4ynex5xq599a90ghn9nc4uhw29v7k6...
@@ -122,8 +177,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB...
 age1pq1q8v5ksgp3xf7mzc4lzctw6a3djpe0ws2yfqkuvy8...
 ```
 
-Post-quantum keys run to about 1,950 characters (shortened above), and each
-one adds about 4.5 KB to every file encrypted to it.
+Post-quantum keys run to about 1,950 characters (shortened above).
 
 An owner line has the form `# @<kind>:<name>`, where `kind` is `github` or
 `key`. Keys below it belong to that owner until the next owner line. gse
@@ -131,15 +185,16 @@ records unsupported GitHub keys as comments so `gse refresh` reports only real
 changes. Personal lists end with their revoked keys, as
 `# revoked: <key> @key:<name>` comments.
 
-`recipients.txt` mirrors the list embedded in the scope's ciphertexts (see
+`recipients.txt` mirrors the list inside the scope's keyring (see
 [Recipient lists](#recipient-lists)). Editing it by hand changes nothing gse
 encrypts to.
 
 ### `.gse/.gitattributes`
 
 ```
-*.age text eol=lf merge=gse diff=gse
-recipients.txt text eol=lf
+*.jsonl text eol=lf merge=gse diff=gse
+keyring.age text eol=lf merge=gse diff=gse
+recipients.txt text eol=lf merge=gse
 ```
 
 LF endings keep `core.autocrlf` on Windows from changing a file's bytes, which
@@ -164,8 +219,8 @@ pull, checkout, and rebase.
 
 ## Working here (humans and agents)
 
-- Edit the plaintext file (for example `.env.local`). gse rewrites the `.age`
-  files here.
+- Edit the plaintext file (for example `.env.local`). gse rewrites the
+  `.jsonl` files here.
 - Keep plaintext env files out of git; they are gitignored on purpose.
 - Keep secret values out of logs, commit messages, and chat transcripts.
 - `gse status` lists tracked files, their scopes, and pending changes.
@@ -181,10 +236,11 @@ pull, checkout, and rebase.
 - `config.toml`: which files gse tracks and the scope each belongs to.
 - `users/<handle>/`: one developer's personal files, readable only by them.
 - `shared/<scope>/`: files shared with a group, such as `team` or `ci`.
-- `*/recipients.txt`: public keys that can decrypt each scope, grouped by owner.
-
-The `.age` files use the standard [age](https://age-encryption.org) format, so
-`age -d -i <identity> <file>` also decrypts them.
+- `*/keyring.age`: each scope's keys, encrypted with
+  [age](https://age-encryption.org) to the scope's members.
+- `*/recipients.txt`: the members' public keys, grouped by owner.
+- `*.jsonl`: one encrypted env file each. Variable names stay readable, so
+  diffs show which variables changed; values and comments are encrypted.
 ```
 
 ## Agent setup
@@ -221,7 +277,7 @@ documents installation and every command.
 - Before working with env files, run `gse --version`. If gse is missing, ask
   the user before installing it as the README describes, then run
   `gse install`, `gse doctor`, and `gse sync`.
-- Edit the plaintext env files; gse rewrites the `.age` files in `.gse/`.
+- Edit the plaintext env files; gse rewrites the encrypted files in `.gse/`.
 - When env files are the only change, commit with `gse commit`.
 - Keep secret values out of logs, commits, and chat.
 - More: `.gse/README.md` and `gse --help`.
@@ -255,7 +311,7 @@ tracks its own plaintext files:
 
 ```
 .git/gse/
-  base/<scope path>.age        # last-synced ciphertext, the merge base
+  base/<scope path>            # last-synced encrypted files and keyrings, the merge base
   conflicts                    # plaintext files waiting for conflict resolution
   backup/                      # unsynced edits a conflicting merge replaced
   tmp/                         # staging for atomic plaintext writes
@@ -285,8 +341,8 @@ personal files.
 
 Personal recipients come from `~/.config/gse/recipients.txt`: the identity's
 public key, your GitHub `ssh-rsa` keys when `github` is set, and keys added with
-`gse grant --scope user`. Any machine with one of those private keys can
-decrypt your files. Replacing the identity (`--force`, or `--import` of a
+`gse grant --scope user`. Any machine with one of those private keys can open
+your personal keyring and decrypt your files. Replacing the identity (`--force`, or `--import` of a
 different key) revokes the old key.
 
 ### Identity discovery
@@ -296,20 +352,22 @@ To decrypt, gse tries these identities in order:
 1. `GSE_IDENTITY`: one or more secret keys in the variable's value (CI).
 2. `GSE_IDENTITY_FILE`: path to an identity file.
 3. `~/.config/gse/identity.txt`.
-4. Each `~/.ssh/*` RSA private key whose `.pub` matches a recipient of the file.
+4. Each `~/.ssh/*` RSA private key whose `.pub` matches a recipient of the
+   keyring.
 
 gse tries the keys that need no passphrase first. It loads an SSH key only
-when those fail and the key's tag matches a stanza in the file's header, so a
-passphrase prompt appears only for a file that key can open. Prompts go to the
+when those fail and the key's tag matches a stanza in the keyring's header, so
+a passphrase prompt appears only for a keyring that key can open. gse opens
+each keyring once per run. Prompts go to the
 terminal; with none (GUI git clients), gse skips that key and warns.
 `GSE_NO_SSH=1` turns SSH keys off.
 
 ### Key types
 
-gse encrypts to two key types:
+gse encrypts keyrings to two key types:
 
 - **Post-quantum age keys** (`age1pq1…`): hybrid ML-KEM-768 and X25519, from
-  `gse keygen` and `gse grant --new-key`. They protect committed ciphertexts
+  `gse keygen` and `gse grant --new-key`. They protect committed keyrings
   from an attacker who stores them now and decrypts them with a future quantum
   computer.
 - **`ssh-rsa` keys**, so teammates can use the RSA keys on their GitHub
@@ -321,9 +379,13 @@ gse leaves out the 256-bit elliptic-curve keys age also supports (X25519
 computers will break them before RSA. It records them, and other unusable
 GitHub keys such as ECDSA, as `# unsupported by gse:` comments.
 
+Values use XChaCha20-Poly1305 under 256-bit scope keys. Symmetric ciphers
+with 256-bit keys keep their strength against quantum computers, so a scope
+is as strong as its keyring.
+
 age refuses to encrypt one file to both post-quantum and classical keys,
 because the file is then only as strong as its classical keys. gse allows the
-mix so a scope can hold RSA keys beside gse keys: `crypto::encrypt` strips
+mix so a scope can hold RSA keys beside gse keys: `crypto::age_encrypt` strips
 age's recipient labels. `gse grant` warns when it adds an RSA key, and
 `gse status` and `gse doctor` name the owners of RSA keys in each scope.
 
@@ -338,17 +400,22 @@ owners need a gse key. Hardware-backed keys come later through age plugins
   a gse key (`age1pq1...`) or an `ssh-rsa` public key (a full `.pub` line
   works; gse drops the comment).
 - `gse grant <github-user>... --scope team` fetches
-  `https://github.com/<user>.keys`, writes an owner block with the `ssh-rsa`
-  keys, re-encrypts every file in the scope, and stages the changes.
+  `https://github.com/<user>.keys` and writes an owner block with the
+  `ssh-rsa` keys.
 - `gse grant --new-key github-actions --scope ci` generates a post-quantum key
   pair, adds the public key, and prints the secret key once for a CI secret.
-- `gse revoke <name> --scope team` removes the owner block and re-encrypts
-  the scope.
+- `gse revoke <name> --scope team` removes the owner block.
 - `gse refresh [--scope team]` re-fetches every `@github` owner, updates the
-  blocks, re-encrypts changed scopes, and reports added and removed keys.
+  blocks, and reports added and removed keys.
 
-With `--scope user` they change your personal list and rewrite your personal
-files in the current repository:
+Each re-encrypts the scope's keyring to the new member list and stages it.
+Adding members leaves the env files alone, and a new member receives every key
+the scope has used, so they can read its history. Removing members also adds a
+fresh key to the keyring and re-encrypts every file in the scope with it, so
+removed members cannot read new versions.
+
+With `--scope user` they change your personal list and your personal keyring
+in the current repository:
 
 - `gse grant --key <pubkey> --name desktop --scope user` adds a key, such as
   another machine's. `--new-key <name>` works too.
@@ -356,59 +423,67 @@ files in the current repository:
   revoked. gse refuses to revoke a key this machine holds, which would lock it
   out; revoke it from another machine.
 - `gse refresh --me` re-fetches your GitHub keys, revoking ones gone from
-  GitHub, and adds the keys and revocations on your personal files in the
+  GitHub, and adds the keys and revocations on your personal keyring in the
   current repository to this machine's list.
 
-A scope's recipient list lives inside its files, so changing access needs a
-scope with at least one file: `gse track .env.ci --scope ci`, then
-`gse grant ... --scope ci`. A new scope's first file encrypts to your own keys.
-
-age generates a fresh file key for every encryption, so re-encryption cuts a
-removed recipient off from new versions. Git history keeps the old versions,
-so gse warns after every removal: rotate the secrets.
+A new shared scope's keyring starts with your own keys, when you grant someone
+or when its first file encrypts. Git history keeps the versions a removed
+member could read, so gse warns after every removal: rotate the secrets.
 
 Only these explicit commands touch the network. Hooks never do.
 
 ## Recipient lists
 
-Hooks encrypt automatically, so the list they encrypt to must come from someone
-who can already decrypt. gse takes it from inside the ciphertext:
+Hooks encrypt automatically, so the keys they encrypt with must come from
+someone who can already decrypt. gse takes them from the scope's keyring:
 
-- **Shared scopes:** hooks re-encrypt to the list embedded in the current
-  ciphertext. Only `gse grant`, `gse revoke`, and `gse refresh` change that
-  list, and each rewrites every file in the scope, which requires decrypting
-  them. Someone who can push but cannot decrypt can edit `recipients.txt`, and
-  hooks ignore the edit and warn that the mirror drifted.
+- **Shared scopes:** hooks encrypt with the keyring's current key. Only
+  `gse grant`, `gse revoke`, and `gse refresh` change the members, and each
+  re-encrypts the keyring, which requires decrypting it. Someone who can push
+  but cannot decrypt can edit `recipients.txt`, and hooks ignore the edit and
+  warn that the mirror drifted.
 - **Personal scope:** each machine keeps its own list in
-  `~/.config/gse/recipients.txt`. Hooks encrypt your personal files to the
-  union of the lists embedded in them and this machine's list, minus revoked
-  keys, so a machine whose list lacks a key you granted elsewhere keeps it on
-  the files. That machine warns when it re-encrypts a personal file, until
-  `gse refresh --me` adds the key to its list.
+  `~/.config/gse/recipients.txt`. Before encrypting a personal file, hooks
+  bring your personal keyring to the union of its list and this machine's
+  list, minus revoked keys, so a machine whose list lacks a key you granted
+  elsewhere keeps it on the keyring. That machine warns when it encrypts a
+  personal file, until `gse refresh --me` adds the key to its list. A removed
+  key rotates the personal key, and outbound sync re-encrypts each file under
+  the new one.
 - **Personal revocations:** a revoked key stays on every list as a
-  `# revoked:` line and off every file that carries the revocation. A machine
-  that reads a revocation copies it into its own list, so its other
+  `# revoked:` line and off every keyring that carries the revocation. A
+  machine that reads a revocation copies it into its own list, so its other
   repositories drop the key at their next commit. gse ignores a revocation of
-  a key this machine holds: a revoked machine cannot read the files that
-  revoke it, so only someone else could have written one.
+  a key this machine holds: a revoked machine cannot read the keyring that
+  revokes it, so only someone else could have written one.
 - **Spreading keys:** a key reaches a machine's own list only through
   `gse grant` or `gse refresh --me`. A key slipped into one repository stays on
-  your files there until you revoke it, and cannot spread to your other
+  your keyring there until you revoke it, and cannot spread to your other
   repositories by itself.
 - **Handle collisions:** gse refuses to write into a user directory it cannot
   decrypt, and points to `gse grant --scope user` for your own other machines
   and to `gse keygen --handle` for a taken handle. The committed
   `users/<handle>/recipients.txt` shows others which keys can read it.
-- **Reporting:** inbound sync compares the embedded lists in the base and the
-  pulled ciphertext and prints each added or removed key with the commit and
-  author that changed it.
+- **Reporting:** inbound sync compares each changed keyring's member list
+  with the last-synced one and prints each added or removed key with the
+  commit and author that changed it.
+- **Replaced keyrings:** gse keeps every key, so a keyring always holds the
+  keys of the versions it replaced: HEAD's when the working tree differs from
+  it, else those in the parents of the commit that last changed it. Inbound
+  sync checks each changed keyring against them, on fresh clones too, and
+  warns when one lacks a key.
 
-Push access stays trusted, as it is for the rest of the repository. Someone with
-push access can still replace a ciphertext outright, wiping content they cannot
-read and listing their own key. Inbound sync reports that as a recipient change.
-In a personal directory, such a key stays until you revoke it, and gse warns
-about it whenever it re-encrypts one of your files.
-Verifying commit signatures on `.gse/` changes would close that gap and can come
+Push access stays trusted, as it is for the rest of the repository. Someone
+with push access but no key can still replace a keyring outright: keep the
+member list, encrypt it to the public keys in `recipients.txt`, and put in a
+scope key of their own. Members' hooks would then encrypt new files in that
+scope with that key. gse warns on pull and clone that the keyring lacks keys
+its previous version held, and the scope's existing files fail to decrypt
+rather than move to the new key. A key someone slips into your personal
+keyring stays until you revoke it, and gse warns about it whenever it
+encrypts one of your files. Someone with push access can also delete or
+reorder lines in an env file, or restore an older version of one. Verifying
+commit signatures on `.gse/` changes would close these gaps and can come
 later.
 
 ## Sync
@@ -420,10 +495,14 @@ For each tracked plaintext file `P` in a scope you can write:
 1. If `P` contains conflict markers, block the commit.
 2. If the committed ciphertext changed since the base (pulled but not yet
    synced), run inbound sync for `P` first.
-3. If `P` matches the decrypted ciphertext and the recipient list is unchanged,
-   skip it. age output is randomized, so re-encrypting unchanged content would
-   rewrite the file on every commit.
-4. Otherwise encrypt `P`, write the `.age` file, `git add` it, and update the
+3. Load the scope's keyring. A new shared scope gets one for your own keys;
+   your personal keyring takes in this machine's list (see
+   [Recipient lists](#recipient-lists)). Either change stages the keyring and
+   `recipients.txt`.
+4. If `P` matches the decrypted file and the file uses the keyring's current
+   key, skip it.
+5. Otherwise encrypt `P` with the current key, keeping the ciphertext of
+   unchanged items, write the `.jsonl` file, `git add` it, and update the
    base.
 
 A plaintext file that disappears stays in git: inbound sync restores it.
@@ -441,12 +520,13 @@ post-commit hook stages it again; otherwise the next commit would revert it.
 
 ### Inbound: post-checkout, post-merge, post-rewrite
 
-For each ciphertext `C` in your user directory and each shared scope you can
-decrypt:
+First, for each keyring in your user directory and each shared scope that
+changed since its base, report member changes (see
+[Recipient lists](#recipient-lists)) and update the base. Then, for each
+encrypted file `C` there that you can decrypt:
 
 1. If `C` equals the base, skip it.
-2. Decrypt `C` and the base. Report any change between their embedded
-   recipient lists.
+2. Decrypt `C` and the base.
 3. If `P` is missing or matches the base, write the decrypted `C` to `P`.
 4. If `P` matches the decrypted `C`, only update the base.
 5. Otherwise run a 3-way line merge (base, `P`, `C`). A clean merge writes `P`.
@@ -486,26 +566,54 @@ diff.gse.textconv = g='/Users/alice/.local/bin/gse'; [ -x "$g" ] || g=$(command 
 Like the hooks, they run the gse binary `gse install` recorded, falling back
 to the gse on PATH ([Hook installation](#hook-installation)).
 
-Git calls the driver when both sides changed the same `.age` file during a
-merge, rebase, or cherry-pick. It decrypts all three versions and merges them
-line by line:
+Git calls the driver when both sides changed the same file during a merge,
+rebase, or cherry-pick. It handles three kinds of file.
 
-- **Clean:** encrypt the result into `%A` and exit 0. The post-merge or
-  post-rewrite hook then decrypts it into `P`, merging any unsynced edits.
+**Encrypted env files.** The driver decrypts all three versions and merges
+them line by line. When the other side's key rotated, the working tree's
+keyring lacks that key, so the driver also reads the scope's keyring in the
+200 most recent commits that changed it, reachable from any ref or from
+`HEAD`, `FETCH_HEAD`, `ORIG_HEAD`, `MERGE_HEAD`, `REBASE_HEAD`, or
+`CHERRY_PICK_HEAD`.
+
+- **Clean:** encrypt the result into `%A` and exit 0, keeping the ciphertext
+  of items unchanged from either side. When the sides used different keys,
+  the result uses both combined: SHA-256 over `gse-combined-key-v1\0` and the
+  keys in id order, with the ids joined by `+`. Only someone who held both
+  keys can read it, so a member that one side revoked never sees the other
+  side's changes. The post-merge or post-rewrite hook then decrypts it into
+  `P`, merging any unsynced edits, and the next outbound sync re-encrypts it
+  with the merged keyring's current key.
 - **Conflict:** write `P` with markers, leave "ours" in `%A`, record it as the
   base, exit 1, and print the next steps: resolve `P`, run `gse sync` (staging
-  the `.age` file resolves the index conflict), then `git commit` or
+  the `.jsonl` file resolves the index conflict), then `git commit` or
   `git rebase --continue`. Unsynced edits in `P` go to `.git/gse/backup/`
   first.
 - **Not a recipient:** keep "ours", exit 1, and name who can merge it.
 
-When both sides changed the embedded recipient list (two members granted access to
-different people), the merged list applies both sides' additions and removals
-to the base list. A personal file merges to the union of both sides' lists and
-this machine's list, minus revoked keys.
+**Keyrings.** The merged keyring holds every key from all three versions.
+Its members, as when two members granted access to different people, apply
+both sides' additions and removals to the base list; a personal keyring
+merges to the union of both sides' lists and this machine's list, minus
+revoked keys. The current key is:
 
-`gse textconv` decrypts for `git diff` and `git log -p`. For files you cannot
-decrypt, it prints `<encrypted; not a recipient>`.
+- the shared current key, when neither side rotated or both chose the same
+  key;
+- the rotating side's new key, when only one side rotated;
+- a fresh key, when both sides rotated, or when the merged list drops a member
+  who could read the chosen key.
+
+The driver refuses to merge a keyring whose base version this machine cannot
+read: without it, a member one side removed looks like one the other side
+added. A member who could read the base merges it instead.
+
+**`recipients.txt`.** The mirror merges its lists the same way, so it matches
+the merged keyring.
+
+`gse textconv` decrypts env files for `git diff` and `git log -p`, and shows a
+keyring as its key ids and member list, never its keys. For files you cannot
+decrypt, it prints `<encrypted; not a recipient>`. `git diff --no-textconv`
+shows what a pull request shows: which variables changed.
 
 ### Safety checks
 
@@ -515,7 +623,7 @@ Hooks block a commit only to stop a plaintext leak:
 - A tracked plaintext file contains conflict markers.
 
 Everything else warns and lets the commit through: a missing identity, a
-decrypt failure, a `recipients.txt` that drifted from the embedded list, a
+decrypt failure, a `recipients.txt` that drifted from the keyring, a
 tracked file that is not gitignored, a `#personal` key given a value in a
 shared file. `GSE_SKIP=1` skips gse for one command.
 `gse init` and `gse track` add ignore rules; `gse doctor` reports gaps.
@@ -609,7 +717,7 @@ file that gives a `#personal` key a value.
 
 ## CI
 
-CI is a recipient like any other:
+CI is a member like any other:
 
 ```
 gse track .env.ci --scope ci                    # the scope's first file
@@ -638,10 +746,10 @@ in `.gse/config.toml`. CI needs no hooks: these commands read `.gse/` directly.
 | `gse keygen [--handle h] [--github u] [--import f]` | Create or import the personal identity |
 | `gse init` | Create `.gse/`, track untracked `.env*` files and gitignore them, write `.gse/README.md` and the `AGENTS.md` section; re-run to refresh them and sync |
 | `gse track <glob> [--scope s]`, `gse untrack <glob>` | Edit tracked patterns |
-| `gse status` | Tracked files, scopes, pending changes, conflicts, recipient drift, RSA keys |
+| `gse status` | Tracked files, scopes, pending changes, files on an older key, conflicts, recipient drift, RSA keys |
 | `gse sync` | Inbound then outbound sync; stages `.gse/` changes |
 | `gse commit [-m msg]` | `gse sync`, then commit only `.gse/` |
-| `gse grant`, `gse revoke`, `gse refresh` | Manage shared-scope recipients and, with `--scope user` or `--me`, your personal list |
+| `gse grant`, `gse revoke`, `gse refresh` | Manage shared-scope members and, with `--scope user` or `--me`, your personal list |
 | `gse run [--stack s] -- <cmd>` | Run a command with the layered environment |
 | `gse export [--stack s] [--format f]` | Print the layered environment |
 | `gse decrypt [--scope s]` | Write plaintext files (CI, recovery) |
@@ -655,13 +763,14 @@ in `.gse/config.toml`. CI needs no hooks: these commands read `.gse/` directly.
 
 - `age` with `ssh` and `armor` features (pure Rust; `plugin` later), and
   `age-core` for the recipient wrapper that allows mixed key types
+- `chacha20poly1305` for values
 - `clap` (derive), `anyhow`
-- `serde`, `toml`
+- `serde`, `serde_json`, `toml`
 - `globset` for tracked patterns
 - `diffy` for 3-way line merges with conflict markers
 - `ureq` with rustls for GitHub key fetches
 - `rpassword` for SSH key passphrases
-- `sha2`, `base64` to match RSA keys to age stanza tags
+- `sha2`, `base64` for key ids, combined keys, and RSA stanza tags
 - Tests: `tempfile`
 
 File locking uses `std::fs::File::lock`.
@@ -674,16 +783,17 @@ src/
   config.rs        .gse/config.toml and ~/.config/gse/config.toml
   recipients.rs    recipients.txt parsing and writing, owner blocks, key types
   identity.rs      identity discovery and lazy RSA keys
-  crypto.rs        age encrypt/decrypt with armor
-  payload.rs       embedded recipient header
+  crypto.rs        age for keyrings; scope keys and XChaCha20-Poly1305 for values
+  keyring.rs       keyring format, rotation, and merges
+  envfile.rs       encrypted env file format
   github.rs        github.com/<user>.keys fetch and filtering
   git.rs           git subprocess helpers
   state.rs         .git/gse state, base copies, lock
   sync.rs          inbound and outbound sync, status
-  merge.rs         3-way merge, merge driver, textconv
+  merge.rs         3-way merge, merge drivers, textconv
   access.rs        grant, revoke, refresh
   setup.rs         keygen, init, track, untrack, commit, decrypt
-  dotenv.rs        parsing, stacks, run, export
+  dotenv.rs        line scanning and parsing, stacks, run, export
   hooks.rs         install, uninstall, doctor, shims, hook dispatch
   templates.rs     .gse/README.md, AGENTS.md section, .gitattributes
   ui.rs, util.rs   messages and file helpers
@@ -696,8 +806,11 @@ temporary directories. Each simulated machine has its own `HOME` and
 `GIT_CONFIG_GLOBAL`. Scenarios cover clones of one bare remote (one person on
 two machines, two people, CI) through commit, partial commit, pull (merge,
 rebase), conflicts, grants by GitHub username with RSA keys, CI keys,
-revocation, `recipients.txt` edits by someone outside the scope, handle
-collisions, stacks, textconv, and the doctor self-test.
+revocation and key rotation, merges across a rotation, concurrent grants,
+diffs that name changed variables, `recipients.txt` edits by someone outside
+the scope, handle collisions, stacks, textconv, and the doctor self-test.
+Unit tests cover the env file format's byte-exact round trip, values moved
+between variables or files, and keyring merges.
 
 CI runs them on Linux x86_64, Linux arm64, and macOS with each runner's git:
 config-based hooks on git 2.54 and later, shims before, and one test that

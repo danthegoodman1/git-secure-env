@@ -2,9 +2,9 @@
 //!
 //! gse tries, in order: `GSE_IDENTITY` (key text, for CI), `GSE_IDENTITY_FILE`,
 //! `~/.config/gse/identity.txt`, and each `~/.ssh` RSA key pair whose public
-//! half matches a file's recipients. gse identities are post-quantum age keys
-//! (`AGE-SECRET-KEY-PQ-1…`). SSH keys load lazily, so gse asks for a
-//! passphrase only for a file that key can open.
+//! half matches a keyring's recipients. gse identities are post-quantum age
+//! keys (`AGE-SECRET-KEY-PQ-1…`). SSH keys load lazily, so gse asks for a
+//! passphrase only for a keyring that key can open.
 
 use crate::config;
 use crate::recipients::KEY_TYPES;

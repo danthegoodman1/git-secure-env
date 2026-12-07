@@ -4,7 +4,7 @@
 //! `# @github:alice (refreshed 2026-11-24)`, starts a block, and the keys
 //! below it belong to that owner until the next owner line. A personal list
 //! also records revoked keys as `# revoked: <key> @key:desktop` comments, so a
-//! key revoked on one machine stays off the files every machine encrypts.
+//! key revoked on one machine stays off the keyrings every machine writes.
 
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeSet;
@@ -262,8 +262,8 @@ impl RecipientList {
         self.keys().map(str::to_string).collect()
     }
 
-    /// Labels of owners with ssh-rsa keys. A file encrypted to an RSA key is
-    /// only as strong as RSA, even beside post-quantum keys.
+    /// Labels of owners with ssh-rsa keys. A keyring encrypted to an RSA key
+    /// is only as strong as RSA, even beside post-quantum keys.
     pub fn rsa_owners(&self) -> Vec<String> {
         self.owners
             .iter()
@@ -543,11 +543,11 @@ pub mod tests {
         let again = RecipientList::parse(&local.render(&["title"])).unwrap();
         assert_eq!(again, local);
 
-        let mut embedded = RecipientList::default();
-        embedded.add_key(OwnerKind::Key, "dan", &k1);
-        embedded.add_key(OwnerKind::Key, "desktop", &k2);
-        embedded.add_key(OwnerKind::Key, "server", &k3);
-        let merged = RecipientList::union(&[&embedded, &local]);
+        let mut on_keyring = RecipientList::default();
+        on_keyring.add_key(OwnerKind::Key, "dan", &k1);
+        on_keyring.add_key(OwnerKind::Key, "desktop", &k2);
+        on_keyring.add_key(OwnerKind::Key, "server", &k3);
+        let merged = RecipientList::union(&[&on_keyring, &local]);
         assert_eq!(merged.key_set(), [k1.clone(), k3.clone()].into());
         assert!(merged.is_revoked(&k2));
         assert_eq!(merged.label_of(&k3).as_deref(), Some("@key:server"));
