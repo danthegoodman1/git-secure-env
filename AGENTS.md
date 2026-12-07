@@ -1,7 +1,8 @@
 # Working on gse
 
 gse is a Rust CLI (`src/`, binary `gse`) that commits `.env` files to git
-encrypted with age. [DESIGN.md](DESIGN.md) is the design; [README.md](README.md)
+with each value encrypted under a scope key, and each scope's keys encrypted
+with age. [DESIGN.md](DESIGN.md) is the design; [README.md](README.md)
 is the user guide.
 
 - `cargo test` runs unit tests and `tests/integration.rs`, which drives the

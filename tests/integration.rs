@@ -204,11 +204,15 @@ fn personal_round_trip_between_machines() {
     let a = start(&world, &laptop, "A=1\n");
 
     let files = laptop.git(&a, &["ls-files"]);
-    assert!(files.contains(".gse/users/dan/.env.local.age"), "{files}");
+    assert!(files.contains(".gse/users/dan/.env.local.jsonl"), "{files}");
+    assert!(files.contains(".gse/users/dan/keyring.age"), "{files}");
     assert!(files.contains(".gse/users/dan/recipients.txt"), "{files}");
     assert!(!files.lines().any(|l| l == ".env.local"), "{files}");
-    let cipher = read(&a.join(".gse/users/dan/.env.local.age"));
-    assert!(cipher.starts_with("-----BEGIN AGE ENCRYPTED FILE-----"));
+    let keyring = read(&a.join(".gse/users/dan/keyring.age"));
+    assert!(keyring.starts_with("-----BEGIN AGE ENCRYPTED FILE-----"));
+    let cipher = read(&a.join(".gse/users/dan/.env.local.jsonl"));
+    assert!(cipher.starts_with("{\"gse\":1,"), "{cipher}");
+    assert!(cipher.contains("\n[\"A\",\""), "{cipher}");
     assert!(!cipher.contains("A=1"));
 
     let desktop = world.machine("desktop", "dan");
@@ -238,11 +242,11 @@ fn unchanged_files_keep_their_ciphertext() {
     let laptop = world.machine("laptop", "dan");
     laptop.setup();
     let a = start(&world, &laptop, "A=1\n");
-    let before = read(&a.join(".gse/users/dan/.env.local.age"));
+    let before = read(&a.join(".gse/users/dan/.env.local.jsonl"));
     write(&a.join("README"), "hi\n");
     laptop.git(&a, &["add", "README"]);
     laptop.git(&a, &["commit", "-q", "-m", "readme"]);
-    assert_eq!(read(&a.join(".gse/users/dan/.env.local.age")), before);
+    assert_eq!(read(&a.join(".gse/users/dan/.env.local.jsonl")), before);
 }
 
 #[test]
@@ -257,8 +261,8 @@ fn partial_commits_keep_the_index_level_with_head() {
     write(&a.join("README"), "hello\n");
     // `git commit <path>` gives hooks a temporary index.
     laptop.git(&a, &["commit", "-q", "-m", "readme", "README"]);
-    let shown = laptop.git(&a, &["show", "HEAD:.gse/users/dan/.env.local.age"]);
-    assert_eq!(shown, read(&a.join(".gse/users/dan/.env.local.age")));
+    let shown = laptop.git(&a, &["show", "HEAD:.gse/users/dan/.env.local.jsonl"]);
+    assert_eq!(shown, read(&a.join(".gse/users/dan/.env.local.jsonl")));
     let status = laptop.git(&a, &["status", "--porcelain", "--", ".gse"]);
     assert_eq!(status, "", "the index lags HEAD:\n{status}");
 }
@@ -439,7 +443,7 @@ fn shims_chain_to_repository_hooks() {
     assert!(
         laptop
             .git(&repo, &["ls-files"])
-            .contains(".gse/users/dan/.env.local.age")
+            .contains(".gse/users/dan/.env.local.jsonl")
     );
 
     laptop.gse(&laptop.root, &["uninstall"]);
@@ -480,8 +484,18 @@ fn shared_scope_with_a_ci_key() {
     assert_eq!(read(&c.join(".env.ci")), "TOKEN=ci-secret\n");
     assert!(!c.join(".env.local").exists());
 
-    // Revoking re-encrypts: the old CI key cannot read new versions.
+    // Revoking rotates the scope key and re-encrypts the scope's files: the
+    // old CI key cannot read new versions.
+    let header = |repo: &Path| {
+        read(&repo.join(".gse/shared/ci/.env.ci.jsonl"))
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let before = header(&a);
     laptop.gse(&a, &["revoke", "github-actions", "--scope", "ci"]);
+    assert_ne!(header(&a), before);
     laptop.git(&a, &["commit", "-q", "-m", "revoke ci"]);
     laptop.git(&a, &["push", "-q", "origin", "main"]);
     ci.git(&c, &["pull", "-q", "--no-rebase"]);
@@ -633,7 +647,7 @@ fn a_taken_handle_is_refused() {
     let other = world.machine("other", "dan");
     other.setup();
     let o = other.clone(&world, "repo");
-    let before = read(&o.join(".gse/users/dan/.env.local.age"));
+    let before = read(&o.join(".gse/users/dan/.env.local.jsonl"));
     write(&o.join(".env.local"), "MINE=1\n");
     write(&o.join("README"), "hi\n");
     other.git(&o, &["add", "README"]);
@@ -644,7 +658,7 @@ fn a_taken_handle_is_refused() {
         "{}",
         text(&out)
     );
-    assert_eq!(read(&o.join(".gse/users/dan/.env.local.age")), before);
+    assert_eq!(read(&o.join(".gse/users/dan/.env.local.jsonl")), before);
 }
 
 #[test]
@@ -655,7 +669,7 @@ fn untrack_removes_encrypted_copies() {
     let a = start(&world, &laptop, "A=1\n");
     laptop.gse(&a, &["untrack", ".env.local"]);
     laptop.git(&a, &["commit", "-q", "-m", "untrack"]);
-    assert!(!laptop.git(&a, &["ls-files"]).contains(".env.local.age"));
+    assert!(!laptop.git(&a, &["ls-files"]).contains(".env.local.jsonl"));
     assert_eq!(read(&a.join(".env.local")), "A=1\n");
 }
 
@@ -765,13 +779,13 @@ fn track_moves_a_file_between_scopes() {
     let a = laptop.clone(&world, "repo");
     write(&a.join(".env.prod"), "A=prod\n");
     laptop.gse(&a, &["init", "--no-agents"]);
-    assert!(a.join(".gse/users/dan/.env.prod.age").exists());
+    assert!(a.join(".gse/users/dan/.env.prod.jsonl").exists());
     laptop.gse(&a, &["track", ".env.prod", "--scope", "ci"]);
     laptop.git(&a, &["commit", "-q", "-m", "init"]);
     let files = laptop.git(&a, &["ls-files", ".gse"]);
-    assert!(files.contains(".gse/shared/ci/.env.prod.age"), "{files}");
-    assert!(!files.contains(".gse/users/dan/.env.prod.age"), "{files}");
-    assert!(!a.join(".gse/users/dan/.env.prod.age").exists());
+    assert!(files.contains(".gse/shared/ci/.env.prod.jsonl"), "{files}");
+    assert!(!files.contains(".gse/users/dan/.env.prod.jsonl"), "{files}");
+    assert!(!a.join(".gse/users/dan/.env.prod.jsonl").exists());
 }
 
 #[test]
@@ -821,7 +835,7 @@ fn hooks_run_the_installed_binary_then_fall_back_to_path() {
     assert!(out.status.success(), "{}", text(&out));
     laptop.gse(&laptop.root, &["keygen", "--handle", "dan"]);
     let a = start(&world, &laptop, "A=1\n");
-    let cipher = ".gse/users/dan/.env.local.age";
+    let cipher = ".gse/users/dan/.env.local.jsonl";
 
     let bare = path_without_gse();
     let found = laptop.run_raw(
@@ -961,4 +975,283 @@ fn a_revoked_personal_key_stays_off_on_every_machine() {
     assert!(!s.join(".env.local").exists());
     laptop.git(&a, &["pull", "-q", "--no-rebase"]);
     assert_eq!(read(&a.join(".env.local")), "A=2\n");
+}
+
+/// dan starts a `team` scope holding `.env` and grants alice, who has her own
+/// machine and key, then both have the repository.
+fn team(world: &World, content: &str) -> (Machine, PathBuf, Machine, PathBuf) {
+    let laptop = world.machine("laptop", "dan");
+    laptop.setup();
+    let a = start(world, &laptop, "A=1\n");
+    let alice = world.machine("alice", "alice");
+    alice.setup();
+    write(&a.join(".env"), content);
+    laptop.gse(&a, &["track", ".env", "--scope", "team"]);
+    laptop.gse(
+        &a,
+        &[
+            "grant",
+            "--key",
+            &alice.public_key(),
+            "--name",
+            "alice",
+            "--scope",
+            "team",
+        ],
+    );
+    laptop.git(&a, &["commit", "-q", "-m", "team"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+    let b = alice.clone(world, "repo");
+    assert_eq!(read(&b.join(".env")), content);
+    (laptop, a, alice, b)
+}
+
+#[test]
+fn granting_rewrites_only_the_keyring() {
+    let world = World::new();
+    let (laptop, a, _alice, _b) = team(&world, "A=1\n");
+    let bob = world.machine("bob", "bob");
+    bob.setup();
+    laptop.gse(
+        &a,
+        &[
+            "grant",
+            "--key",
+            &bob.public_key(),
+            "--name",
+            "bob",
+            "--scope",
+            "team",
+        ],
+    );
+    let staged = laptop.git(&a, &["diff", "--cached", "--name-only"]);
+    assert_eq!(
+        staged,
+        ".gse/shared/team/keyring.age\n.gse/shared/team/recipients.txt\n"
+    );
+    laptop.git(&a, &["commit", "-q", "-m", "grant bob"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+    let c = bob.clone(&world, "repo");
+    assert_eq!(read(&c.join(".env")), "A=1\n");
+}
+
+#[test]
+fn diffs_name_the_changed_variables() {
+    let world = World::new();
+    let (laptop, a, _alice, _b) = team(&world, "# db\nA=1\nB=1\nC=1\n");
+    write(&a.join(".env"), "# db\nA=1\nB=2\nC=1\n");
+    laptop.gse(&a, &["commit"]);
+    let diff = laptop.git(
+        &a,
+        &[
+            "diff",
+            "--no-textconv",
+            "HEAD~1",
+            "HEAD",
+            "--",
+            ".gse/shared/team/.env.jsonl",
+        ],
+    );
+    let changed: Vec<&str> = diff
+        .lines()
+        .filter(|l| {
+            (l.starts_with('+') || l.starts_with('-'))
+                && !l.starts_with("+++")
+                && !l.starts_with("---")
+        })
+        .collect();
+    assert_eq!(changed.len(), 2, "{diff}");
+    assert!(
+        changed.iter().all(|l| l[1..].starts_with("[\"B\",\"")),
+        "{diff}"
+    );
+    assert!(!diff.contains("B=2"), "{diff}");
+}
+
+#[test]
+fn merges_across_a_key_rotation() {
+    let world = World::new();
+    let (laptop, a, alice, b) = team(&world, "A=1\nB=1\nC=1\n");
+    laptop.gse(&a, &["grant", "--new-key", "ci", "--scope", "team"]);
+    laptop.git(&a, &["commit", "-q", "-m", "ci"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+    alice.git(&b, &["pull", "-q", "--no-rebase"]);
+
+    // dan edits A and revokes ci, which rotates the key; meanwhile alice
+    // edits C under the old key.
+    write(&a.join(".env"), "A=2\nB=1\nC=1\n");
+    laptop.gse(&a, &["revoke", "ci", "--scope", "team"]);
+    laptop.gse(&a, &["commit", "-m", "rotate"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+    write(&b.join(".env"), "A=1\nB=1\nC=3\n");
+    alice.gse(&b, &["commit", "-m", "edit C"]);
+
+    alice.git(&b, &["pull", "-q", "--no-rebase"]);
+    assert_eq!(read(&b.join(".env")), "A=2\nB=1\nC=3\n");
+    // The merge encrypts under both keys combined, which ci, holding only the
+    // old key, cannot read. alice's next commit moves it to the new key.
+    let cipher = read(&b.join(".gse/shared/team/.env.jsonl"));
+    assert!(cipher.lines().next().unwrap().contains('+'), "{cipher}");
+    assert!(alice.gse(&b, &["status"]).contains("older key"));
+    alice.gse(&b, &["commit", "-m", "re-encrypt"]);
+    let cipher = read(&b.join(".gse/shared/team/.env.jsonl"));
+    assert!(!cipher.lines().next().unwrap().contains('+'), "{cipher}");
+    alice.git(&b, &["push", "-q", "origin", "main"]);
+
+    laptop.git(&a, &["pull", "-q", "--no-rebase"]);
+    assert_eq!(read(&a.join(".env")), "A=2\nB=1\nC=3\n");
+    assert!(laptop.gse(&a, &["status"]).contains("in sync"));
+}
+
+#[test]
+fn concurrent_grants_merge_the_keyring() {
+    let world = World::new();
+    let (laptop, a, alice, b) = team(&world, "A=1\n");
+    let bob = world.machine("bob", "bob");
+    bob.setup();
+    let carol = world.machine("carol", "carol");
+    carol.setup();
+    let grant = |m: &Machine, repo: &Path, who: &Machine| {
+        m.gse(
+            repo,
+            &[
+                "grant",
+                "--key",
+                &who.public_key(),
+                "--name",
+                &who.name,
+                "--scope",
+                "team",
+            ],
+        );
+        m.git(repo, &["commit", "-q", "-m", "grant"]);
+    };
+    grant(&laptop, &a, &bob);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+    grant(&alice, &b, &carol);
+    let out = alice.git_out(&b, &["pull", "-q", "--no-rebase"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let mirror = read(&b.join(".gse/shared/team/recipients.txt"));
+    assert!(
+        mirror.contains("@key:bob") && mirror.contains("@key:carol"),
+        "{mirror}"
+    );
+    alice.git(&b, &["push", "-q", "origin", "main"]);
+    for who in [&bob, &carol] {
+        let repo = who.clone(&world, &format!("repo-{}", who.name));
+        assert_eq!(read(&repo.join(".env")), "A=1\n");
+    }
+}
+
+#[test]
+fn a_keyring_merge_needs_the_base() {
+    let world = World::new();
+    let (laptop, a, alice, b) = team(&world, "A=1\n");
+    let bob = world.machine("bob", "bob");
+    bob.setup();
+    let carol = world.machine("carol", "carol");
+    carol.setup();
+    let grant = |m: &Machine, repo: &Path, who: &Machine| {
+        m.gse(
+            repo,
+            &[
+                "grant",
+                "--key",
+                &who.public_key(),
+                "--name",
+                &who.name,
+                "--scope",
+                "team",
+            ],
+        );
+    };
+    grant(&laptop, &a, &bob);
+    laptop.git(&a, &["commit", "-q", "-m", "grant bob"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+    alice.git(&b, &["pull", "-q", "--no-rebase"]);
+
+    laptop.gse(&a, &["revoke", "bob", "--scope", "team"]);
+    grant(&laptop, &a, &carol);
+    laptop.git(&a, &["commit", "-q", "-m", "revoke bob, grant carol"]);
+    laptop.git(&a, &["push", "-q", "origin", "main"]);
+    alice.git(&b, &["switch", "-q", "-c", "side"]);
+    grant(&alice, &b, &carol);
+    alice.git(&b, &["commit", "-q", "-m", "grant carol"]);
+    alice.git(&b, &["push", "-q", "origin", "side"]);
+
+    // carol joined after the merge base, so she cannot tell that main removed
+    // bob rather than side adding him. She refuses to merge the keyring.
+    let c = carol.clone(&world, "repo-carol");
+    carol.git(&c, &["fetch", "-q", "origin"]);
+    let out = carol.git_out(&c, &["merge", "--no-edit", "origin/side"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        stderr(&out).contains("the version both sides started from"),
+        "{}",
+        text(&out)
+    );
+    let keyring = carol.gse(&c, &["textconv", ".gse/shared/team/keyring.age"]);
+    assert!(!keyring.contains("@key:bob"), "{keyring}");
+}
+
+#[test]
+fn switching_to_an_older_branch_is_quiet() {
+    let world = World::new();
+    let (laptop, a, _alice, _b) = team(&world, "A=1\n");
+    laptop.gse(&a, &["grant", "--new-key", "ci", "--scope", "team"]);
+    laptop.git(&a, &["commit", "-q", "-m", "ci"]);
+    laptop.git(&a, &["branch", "old"]);
+    laptop.gse(&a, &["revoke", "ci", "--scope", "team"]);
+    laptop.git(&a, &["commit", "-q", "-m", "rotate"]);
+    for branch in ["old", "main"] {
+        let out = laptop.git_out(&a, &["switch", "-q", branch]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(!stderr(&out).contains("lacks keys"), "{}", text(&out));
+    }
+}
+
+#[test]
+fn a_replaced_keyring_draws_a_warning() {
+    let world = World::new();
+    let (laptop, a, _alice, _b) = team(&world, "A=1\n");
+
+    // mallory can push but cannot read the team scope. She replaces its
+    // keyring with one of her own that also lists dan.
+    let mallory = world.machine("mallory", "mallory");
+    mallory.setup();
+    let m = mallory.clone(&world, "repo-mallory");
+    mallory.git(&m, &["rm", "-q", ".gse/shared/team/keyring.age"]);
+    mallory.gse(
+        &m,
+        &[
+            "grant",
+            "--key",
+            &laptop.public_key(),
+            "--name",
+            "dan",
+            "--scope",
+            "team",
+        ],
+    );
+    mallory.git(&m, &["commit", "-q", "-m", "replace"]);
+    mallory.git(&m, &["push", "-q", "origin", "main"]);
+
+    let out = laptop.git_out(&a, &["pull", "-q", "--no-rebase"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("lacks keys its previous version held"),
+        "{err}"
+    );
+    assert!(err.contains("+ ") && err.contains("@key:mallory"), "{err}");
+
+    // A fresh clone has no synced copy to compare with, and warns too.
+    let desktop = world.machine("desktop", "dan");
+    desktop.setup_as(&laptop);
+    let out = desktop.git_out(
+        &desktop.root,
+        &["clone", "-q", world.remote().to_str().unwrap(), "repo"],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(stderr(&out).contains("lacks keys"), "{}", text(&out));
 }

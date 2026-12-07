@@ -95,7 +95,7 @@ impl Repo {
     }
 
     /// Stages paths, forcing past ignore rules: a `.env*` ignore pattern also
-    /// matches `.gse/users/dan/.env.local.age`. Callers pass only `.gse/` paths
+    /// matches `.gse/users/dan/.env.local.jsonl`. Callers pass only `.gse/` paths
     /// and files gse manages.
     pub fn add(&self, paths: &[String]) -> Result<()> {
         if paths.is_empty() {

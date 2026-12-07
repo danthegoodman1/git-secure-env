@@ -1,23 +1,31 @@
 //! Sync between plaintext env files and their encrypted copies in `.gse/`.
 //!
-//! Outbound (pre-commit, `gse sync`) encrypts a plaintext file when its content
-//! changed. Inbound (post-checkout, post-merge, post-rewrite, `gse sync`)
-//! decrypts a ciphertext that changed, merging with local edits against the
-//! last-synced ciphertext kept in `.git/gse/base/`.
+//! Each scope directory holds a keyring (`keyring.age`) and one `.jsonl` file
+//! per env file. Outbound (pre-commit, `gse sync`) encrypts a plaintext file
+//! when its content changed or its scope's key rotated. Inbound
+//! (post-checkout, post-merge, post-rewrite, `gse sync`) decrypts a file that
+//! changed, merging with local edits against the last-synced version kept in
+//! `.git/gse/base/`.
 
 use crate::config::{self, GlobalConfig, Matcher, RepoConfig, USER_SCOPE};
-use crate::crypto::{self, Decrypted};
+use crate::crypto::Key;
+use crate::envfile::{self, EnvFile, Opened};
 use crate::git::Repo;
 use crate::identity::{self, Identities};
+use crate::keyring::{self, Keyring};
 use crate::merge;
 use crate::recipients::{Owner, OwnerKind, RecipientList, rsa_note};
 use crate::state::State;
 use crate::ui;
 use crate::util::{has_conflict_markers, read_opt, write_file, write_private};
 use anyhow::{Context, Result};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// The extension of encrypted env files.
+pub const CIPHER_EXT: &str = ".jsonl";
+pub const KEYRING: &str = "keyring.age";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -39,6 +47,25 @@ impl Scope {
             Scope::Shared(s) => format!("shared/{s}"),
         }
     }
+
+    pub fn from_label(label: &str) -> Option<Scope> {
+        let scope = match label.split_once('/')? {
+            ("users", h) => Scope::User(h.to_string()),
+            ("shared", s) => Scope::Shared(s.to_string()),
+            _ => return None,
+        };
+        match &scope {
+            Scope::User(n) | Scope::Shared(n) => config::valid_name(n).then_some(scope),
+        }
+    }
+
+    pub fn keyring(&self) -> String {
+        format!("{}/{KEYRING}", self.dir())
+    }
+
+    pub fn mirror(&self) -> String {
+        format!("{}/recipients.txt", self.dir())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +77,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(plain: &str, scope: Scope) -> Self {
-        let cipher = format!("{}/{plain}.age", scope.dir());
+        let cipher = format!("{}/{plain}{CIPHER_EXT}", scope.dir());
         Self {
             plain: plain.to_string(),
             scope,
@@ -72,7 +99,6 @@ pub enum Outbound {
     Encrypted,
     NotRecipient,
     Collision,
-    NoRecipients,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,9 +112,11 @@ pub enum Inbound {
     NotRecipient,
 }
 
+/// What this machine can do with a scope, from its keyring.
 #[derive(Clone)]
-pub enum ScopeInfo {
-    Member(RecipientList),
+pub enum Access {
+    Member(Keyring),
+    /// No keyring yet.
     Empty,
     Outsider,
 }
@@ -100,10 +128,11 @@ pub struct Ctx {
     pub me: Option<Me>,
     pub ids: Identities,
     pub state: State,
-    scopes: RefCell<HashMap<String, ScopeInfo>>,
-    personal: RefCell<Option<RecipientList>>,
-    /// Keys on your personal files that this machine's list lacks, reported
-    /// once per run when gse encrypts one of them.
+    access: RefCell<HashMap<String, Access>>,
+    history: RefCell<HashMap<String, Vec<Key>>>,
+    personal_synced: Cell<bool>,
+    /// Keys on your personal keyring that this machine's list lacks, reported
+    /// once per run when gse encrypts one of your files.
     unknown_personal: RefCell<Option<Vec<String>>>,
 }
 
@@ -164,8 +193,8 @@ fn locked_out(scope: &Scope) -> String {
     )
 }
 
-/// Repository-relative paths of the `.age` files under `rel`, sorted.
-pub fn walk_age(root: &Path, rel: &str) -> Vec<String> {
+/// Repository-relative paths of the encrypted env files under `rel`, sorted.
+pub fn walk_ciphers(root: &Path, rel: &str) -> Vec<String> {
     fn walk(root: &Path, rel: &str, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(root.join(rel)) else {
             return;
@@ -175,7 +204,7 @@ pub fn walk_age(root: &Path, rel: &str) -> Vec<String> {
             let child = format!("{rel}/{name}");
             match entry.file_type() {
                 Ok(t) if t.is_dir() => walk(root, &child, out),
-                Ok(_) if name.ends_with(".age") => out.push(child),
+                Ok(_) if name.ends_with(CIPHER_EXT) => out.push(child),
                 _ => {}
             }
         }
@@ -203,18 +232,15 @@ impl Ctx {
             me,
             ids,
             state,
-            scopes: RefCell::new(HashMap::new()),
-            personal: RefCell::new(None),
+            access: RefCell::new(HashMap::new()),
+            history: RefCell::new(HashMap::new()),
+            personal_synced: Cell::new(false),
             unknown_personal: RefCell::new(None),
         }))
     }
 
     pub fn abs(&self, rel: &str) -> PathBuf {
         self.repo.root.join(rel)
-    }
-
-    pub fn decrypt(&self, bytes: &[u8]) -> Result<Option<Decrypted>> {
-        crypto::decrypt(bytes, &self.ids)
     }
 
     pub fn entry_for_plain(&self, plain: &str) -> Option<Entry> {
@@ -236,7 +262,7 @@ impl Ctx {
             let (s, t) = rest.strip_prefix("shared/")?.split_once('/')?;
             (Scope::Shared(s.to_string()), t)
         };
-        let plain = tail.strip_suffix(".age")?;
+        let plain = tail.strip_suffix(CIPHER_EXT)?;
         Some(Entry {
             plain: plain.to_string(),
             scope,
@@ -248,8 +274,18 @@ impl Ctx {
         shared_scopes(&self.repo.root)
     }
 
+    /// Your user directory and each shared scope.
+    fn scopes_here(&self) -> Vec<Scope> {
+        let mut scopes = Vec::new();
+        if let Some(me) = &self.me {
+            scopes.push(Scope::User(me.handle.clone()));
+        }
+        scopes.extend(self.shared_scopes().into_iter().map(Scope::Shared));
+        scopes
+    }
+
     /// Every file gse syncs here: plaintext files matching a rule, plus
-    /// ciphertexts in your user directory and in each shared scope.
+    /// encrypted files in your user directory and in each shared scope.
     pub fn entries(&self) -> Result<Vec<Entry>> {
         let mut map: BTreeMap<String, Entry> = BTreeMap::new();
         for path in self.repo.candidates()? {
@@ -260,15 +296,8 @@ impl Ctx {
                 map.entry(entry.cipher.clone()).or_insert(entry);
             }
         }
-        let mut dirs = Vec::new();
-        if let Some(me) = &self.me {
-            dirs.push(Scope::User(me.handle.clone()).dir());
-        }
-        for scope in self.shared_scopes() {
-            dirs.push(Scope::Shared(scope).dir());
-        }
-        for dir in dirs {
-            for cipher in walk_age(&self.repo.root, &dir) {
+        for scope in self.scopes_here() {
+            for cipher in walk_ciphers(&self.repo.root, &scope.dir()) {
                 if let Some(entry) = Self::entry_for_cipher(&cipher) {
                     map.entry(cipher).or_insert(entry);
                 }
@@ -277,76 +306,220 @@ impl Ctx {
         Ok(map.into_values().collect())
     }
 
-    /// Whether this machine can read a shared scope, and its recipient list.
-    pub fn scope_info(&self, name: &str) -> ScopeInfo {
-        if let Some(info) = self.scopes.borrow().get(name) {
-            return info.clone();
+    /// Whether this machine can read a scope, from its keyring.
+    pub fn access(&self, scope: &Scope) -> Result<Access> {
+        let dir = scope.dir();
+        if let Some(access) = self.access.borrow().get(&dir) {
+            return Ok(access.clone());
         }
-        let files = walk_age(&self.repo.root, &Scope::Shared(name.to_string()).dir());
-        let mut info = if files.is_empty() {
-            ScopeInfo::Empty
-        } else {
-            ScopeInfo::Outsider
+        let path = scope.keyring();
+        let access = match read_opt(&self.abs(&path)) {
+            None => Access::Empty,
+            Some(bytes) => match Keyring::decrypt(&bytes, &self.ids)
+                .with_context(|| format!("cannot read {path}"))?
+            {
+                Some(kr) => Access::Member(kr),
+                None => Access::Outsider,
+            },
         };
-        for file in &files {
-            let Some(bytes) = read_opt(&self.abs(file)) else {
+        self.access.borrow_mut().insert(dir, access.clone());
+        Ok(access)
+    }
+
+    /// The scope's keyring, when this machine is a member.
+    pub fn keyring(&self, scope: &Scope) -> Result<Option<Keyring>> {
+        Ok(match self.access(scope)? {
+            Access::Member(kr) => Some(kr),
+            _ => None,
+        })
+    }
+
+    fn forget(&self, scope: &Scope) {
+        self.access.borrow_mut().remove(&scope.dir());
+        if matches!(scope, Scope::User(_)) {
+            self.personal_synced.set(false);
+        }
+    }
+
+    /// Decrypts an encrypted env file with its scope's keyring. `Ok(None)`
+    /// means this machine cannot read the scope.
+    pub fn decrypt(&self, e: &Entry, bytes: &[u8]) -> Result<Option<Opened>> {
+        let file = EnvFile::parse(bytes).with_context(|| format!("cannot parse {}", e.cipher))?;
+        let Some(kr) = self.keyring(&e.scope)? else {
+            return Ok(None);
+        };
+        let key = kr.resolve(&file.key).with_context(|| {
+            format!(
+                "{} is encrypted under key {}, which {} lacks",
+                e.cipher,
+                file.key,
+                e.scope.keyring()
+            )
+        })?;
+        open_with(&file, e, &key).map(Some)
+    }
+
+    /// Like `decrypt`, but also takes keys from earlier versions of the scope's
+    /// keyring anywhere in this repository's history, such as the other side
+    /// of a merge whose key rotated.
+    pub fn decrypt_any(&self, e: &Entry, bytes: &[u8]) -> Result<Option<Opened>> {
+        let file = EnvFile::parse(bytes).with_context(|| format!("cannot parse {}", e.cipher))?;
+        let mut keys = self.keyring(&e.scope)?.map(|k| k.keys).unwrap_or_default();
+        if keyring::resolve_in(&keys, &file.key).is_none() {
+            keys.extend(self.history_keys(&e.scope));
+        }
+        match keyring::resolve_in(&keys, &file.key) {
+            Some(key) => open_with(&file, e, &key).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Every key in the versions of a scope's keyring that this machine can
+    /// read, across commits reachable from any ref.
+    pub fn history_keys(&self, scope: &Scope) -> Vec<Key> {
+        if let Some(keys) = self.history.borrow().get(&scope.dir()) {
+            return keys.clone();
+        }
+        let path = scope.keyring();
+        let heads: Vec<&str> = [
+            "HEAD",
+            "FETCH_HEAD",
+            "ORIG_HEAD",
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+        ]
+        .into_iter()
+        .filter(|r| {
+            self.repo
+                .succeeds(&["rev-parse", "-q", "--verify", &format!("{r}^{{commit}}")])
+        })
+        .collect();
+        let mut args = vec!["log", "--format=%H", "-n", "200", "--all"];
+        args.extend(heads);
+        args.extend(["--", path.as_str()]);
+        let mut keys: Vec<Key> = Vec::new();
+        let mut seen = HashSet::new();
+        for commit in self.repo.run(&args).unwrap_or_default().lines() {
+            let Ok(text) = self.repo.run(&["show", &format!("{commit}:{path}")]) else {
                 continue;
             };
-            if let Ok(Some(d)) = self.decrypt(&bytes)
-                && !d.list.is_empty()
-            {
-                info = ScopeInfo::Member(d.list);
-                break;
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            if let Ok(Some(kr)) = Keyring::decrypt(text.as_bytes(), &self.ids) {
+                for key in kr.keys {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
             }
         }
-        self.scopes
+        self.history.borrow_mut().insert(scope.dir(), keys.clone());
+        keys
+    }
+
+    /// Encrypts and stages a scope's keyring, and its `recipients.txt`.
+    pub fn save_keyring(&self, scope: &Scope, kr: &Keyring) -> Result<()> {
+        let path = scope.keyring();
+        let bytes = kr.encrypt()?;
+        write_file(&self.abs(&path), &bytes)?;
+        self.repo.add(std::slice::from_ref(&path))?;
+        self.state.set_base(&path, &bytes)?;
+        self.access
             .borrow_mut()
-            .insert(name.to_string(), info.clone());
-        info
+            .insert(scope.dir(), Access::Member(kr.clone()));
+        self.write_mirror(scope, &kr.list, false)
     }
 
-    pub fn forget_scope(&self, name: &str) {
-        self.scopes.borrow_mut().remove(name);
+    /// The keyring a file encrypts with. A new shared scope gets a keyring
+    /// for your own keys; your personal keyring follows this machine's list.
+    fn ensure_keyring(&self, scope: &Scope) -> Result<Option<Keyring>> {
+        match scope {
+            Scope::User(_) if self.personal_synced.get() => self.keyring(scope),
+            Scope::User(_) => match &self.me {
+                Some(me) => self.sync_personal_keyring(&me.personal, &[], true),
+                None => Ok(None),
+            },
+            Scope::Shared(_) => match self.access(scope)? {
+                Access::Member(kr) => Ok(Some(kr)),
+                Access::Outsider => Ok(None),
+                Access::Empty => {
+                    let Some(me) = &self.me else {
+                        return Ok(None);
+                    };
+                    let mut list = me.personal.clone();
+                    list.revoked.clear();
+                    let kr = Keyring::new(list);
+                    self.save_keyring(scope, &kr)?;
+                    Ok(Some(kr))
+                }
+            },
+        }
     }
 
-    pub fn forget_personal(&self) {
-        self.personal.borrow_mut().take();
+    /// Brings your personal keyring here up to date: the keys already on it
+    /// plus `local` (this machine's list), minus revoked keys. Removing a key
+    /// rotates the scope key. `regranted` keys lose their revocation, and
+    /// `create` makes a keyring when there is none.
+    pub fn sync_personal_keyring(
+        &self,
+        local: &RecipientList,
+        regranted: &[String],
+        create: bool,
+    ) -> Result<Option<Keyring>> {
+        let Some(me) = &self.me else {
+            return Ok(None);
+        };
+        let scope = Scope::User(me.handle.clone());
+        let mut kr = match self.access(&scope)? {
+            Access::Outsider => return Ok(None),
+            Access::Empty if !create => return Ok(None),
+            Access::Empty => {
+                let kr = Keyring::new(self.personal_target(local, &RecipientList::default()));
+                self.save_keyring(&scope, &kr)?;
+                self.personal_synced.set(true);
+                return Ok(Some(kr));
+            }
+            Access::Member(kr) => kr,
+        };
+        let mut on_keyring = kr.list.clone();
+        for key in regranted {
+            on_keyring.unrevoke(key);
+        }
+        let list = self.personal_target(local, &on_keyring);
+        if list != kr.list {
+            kr.set_list(list);
+            self.save_keyring(&scope, &kr)?;
+        }
+        self.personal_synced.set(true);
+        Ok(Some(kr))
     }
 
-    /// The union of the lists inside your personal files here that this
-    /// machine can read, revoked keys included.
+    /// The list on your personal keyring here, revoked keys included.
     pub fn user_dir_list(&self) -> RecipientList {
         let Some(me) = &self.me else {
             return RecipientList::default();
         };
-        let mut lists = Vec::new();
-        for file in walk_age(&self.repo.root, &Scope::User(me.handle.clone()).dir()) {
-            if let Some(bytes) = read_opt(&self.abs(&file))
-                && let Ok(Some(d)) = self.decrypt(&bytes)
-            {
-                lists.push(d.list);
-            }
-        }
-        RecipientList::union(&lists.iter().collect::<Vec<_>>())
+        self.keyring(&Scope::User(me.handle.clone()))
+            .ok()
+            .flatten()
+            .map(|kr| kr.list)
+            .unwrap_or_default()
     }
 
-    /// The list your personal files here encrypt to: the keys already on them
-    /// plus this machine's list, minus revoked keys. The first call per run
-    /// copies the files' revocations into `~/.config/gse/recipients.txt`, so
-    /// this machine's other repositories drop those keys too.
-    pub fn personal_list(&self) -> Option<RecipientList> {
-        if let Some(list) = self.personal.borrow().as_ref() {
-            return Some(list.clone());
-        }
-        let me = self.me.as_ref()?;
-        let mut on_files = self.user_dir_list();
+    /// The keys on your personal keyring plus `local`, minus revoked keys.
+    /// Copies the keyring's revocations into `~/.config/gse/recipients.txt`,
+    /// so this machine's other repositories drop those keys too.
+    fn personal_target(&self, local: &RecipientList, on_keyring: &RecipientList) -> RecipientList {
+        let mut on = on_keyring.clone();
         // A revocation of this machine's own key can only come from someone
-        // other than you: a revoked machine cannot read the files that say so.
+        // other than you: a revoked machine cannot read the keyring that says so.
         let own = self.ids.public_keys();
-        on_files.revoked.retain(|r| !own.contains(&r.key));
-        self.adopt_revocations(&me.personal, &on_files);
-        let list = RecipientList::union(&[&on_files, &me.personal]);
-        let known = me.personal.key_set();
+        on.revoked.retain(|r| !own.contains(&r.key));
+        self.adopt_revocations(local, &on);
+        let list = RecipientList::union(&[&on, local]);
+        let known = local.key_set();
         let unknown: Vec<String> = list
             .owners
             .iter()
@@ -355,11 +528,10 @@ impl Ctx {
             .map(|(k, label)| format!("{} {label}", crate::recipients::short(k)))
             .collect();
         *self.unknown_personal.borrow_mut() = Some(unknown);
-        *self.personal.borrow_mut() = Some(list.clone());
-        Some(list)
+        list
     }
 
-    /// Warns, once, about keys on your personal files that this machine's
+    /// Warns, once, about keys on your personal keyring that this machine's
     /// list lacks: a key you added on another machine, or one someone else
     /// slipped in.
     fn warn_unknown_personal(&self) {
@@ -377,10 +549,10 @@ impl Ctx {
         }
     }
 
-    /// Records revocations found on your personal files in this machine's list.
-    fn adopt_revocations(&self, local: &RecipientList, on_files: &RecipientList) {
+    /// Records revocations found on your personal keyring in this machine's list.
+    fn adopt_revocations(&self, local: &RecipientList, on_keyring: &RecipientList) {
         let mut updated = local.clone();
-        for r in &on_files.revoked {
+        for r in &on_keyring.revoked {
             if !updated.is_revoked(&r.key) {
                 if updated.key_set().contains(&r.key) {
                     ui::info(format!(
@@ -403,29 +575,44 @@ impl Ctx {
         }
     }
 
-    /// The list a file encrypts to: in your user directory, `personal_list`;
-    /// in a shared scope, the list inside the file's current ciphertext, else
-    /// the scope's, else (a new scope) your own keys.
-    fn target_list(&self, e: &Entry, current: Option<&Decrypted>) -> Option<RecipientList> {
-        match &e.scope {
-            Scope::User(_) => self.personal_list(),
-            Scope::Shared(name) => {
-                if let Some(d) = current
-                    && !d.list.is_empty()
-                {
-                    return Some(d.list.clone());
-                }
-                match self.scope_info(name) {
-                    ScopeInfo::Member(list) => Some(list),
-                    ScopeInfo::Empty => self.me.as_ref().map(|m| {
-                        let mut list = m.personal.clone();
-                        list.revoked.clear();
-                        list
-                    }),
-                    ScopeInfo::Outsider => None,
-                }
-            }
+    /// Every encrypted file in `scope`, with its bytes, decrypted. Fails on
+    /// the first file this machine cannot open.
+    pub fn open_scope(&self, scope: &Scope) -> Result<Vec<(Entry, Vec<u8>, Opened)>> {
+        let mut files = Vec::new();
+        for cipher in walk_ciphers(&self.repo.root, &scope.dir()) {
+            let Some(e) = Self::entry_for_cipher(&cipher) else {
+                continue;
+            };
+            let bytes =
+                read_opt(&self.abs(&cipher)).with_context(|| format!("cannot read {cipher}"))?;
+            let opened = self
+                .decrypt(&e, &bytes)?
+                .with_context(|| format!("your keys cannot open {cipher}"))?;
+            files.push((e, bytes, opened));
         }
+        Ok(files)
+    }
+
+    /// Re-encrypts the files `open_scope` returned that an older key
+    /// encrypted, with the scope's current key, and stages them.
+    pub fn reseal(&self, scope: &Scope, files: Vec<(Entry, Vec<u8>, Opened)>) -> Result<()> {
+        let kr = self
+            .keyring(scope)?
+            .with_context(|| format!("your keys cannot open {}", scope.keyring()))?;
+        let key = kr.current();
+        let mut staged = Vec::new();
+        for (e, old, opened) in files {
+            if opened.key == key.id {
+                continue;
+            }
+            let new = envfile::seal(&opened.content, &scope.label(), &e.plain, key, &[]).render();
+            write_file(&self.abs(&e.cipher), &new)?;
+            if self.state.base(&e.cipher).as_deref() == Some(old.as_slice()) {
+                self.state.set_base(&e.cipher, &new)?;
+            }
+            staged.push(e.cipher);
+        }
+        self.repo.add(&staged)
     }
 
     pub fn write_plain(&self, e: &Entry, bytes: &[u8]) -> Result<()> {
@@ -441,19 +628,8 @@ impl Ctx {
         list: &RecipientList,
         check_drift: bool,
     ) -> Result<()> {
-        let rel = format!("{}/recipients.txt", scope.dir());
-        let header: Vec<String> = match scope {
-            Scope::User(h) => vec![
-                format!("Keys that can read .gse/users/{h}/. {h} changes them with gse grant and revoke --scope user."),
-                "A valid age recipients file. gse rewrites it; edits here change nothing gse encrypts to.".into(),
-            ],
-            Scope::Shared(s) => vec![
-                format!("Keys that can read .gse/shared/{s}/. Change them with gse grant, revoke, and refresh."),
-                "A valid age recipients file. gse rewrites it; edits here change nothing gse encrypts to.".into(),
-            ],
-        };
-        let header: Vec<&str> = header.iter().map(String::as_str).collect();
-        let text = list.render(&header);
+        let rel = scope.mirror();
+        let text = mirror_text(scope, list);
         let path = self.abs(&rel);
         let existing = std::fs::read_to_string(&path).ok();
         if existing.as_deref() == Some(text.as_str()) {
@@ -465,11 +641,36 @@ impl Ctx {
             && old.key_set() != list.key_set()
         {
             ui::warn(format!(
-                "{rel} differed from the scope's encrypted recipient list; gse restored it"
+                "{rel} differed from the scope's keyring; gse restored it"
             ));
         }
         write_file(&path, text.as_bytes())?;
         self.repo.add(&[rel])
+    }
+}
+
+/// The text of a scope's `recipients.txt` for `list`.
+pub fn mirror_text(scope: &Scope, list: &RecipientList) -> String {
+    let header: Vec<String> = match scope {
+            Scope::User(h) => vec![
+                format!("Keys that can read .gse/users/{h}/. {h} changes them with gse grant and revoke --scope user."),
+                "A valid age recipients file. gse rewrites it from keyring.age; edits here change nothing.".into(),
+            ],
+            Scope::Shared(s) => vec![
+                format!("Keys that can read .gse/shared/{s}/. Change them with gse grant, revoke, and refresh."),
+                "A valid age recipients file. gse rewrites it from keyring.age; edits here change nothing.".into(),
+            ],
+        };
+    let header: Vec<&str> = header.iter().map(String::as_str).collect();
+    list.render(&header)
+}
+
+impl Ctx {
+    fn unreadable(e: &Entry) -> Outbound {
+        match e.scope {
+            Scope::User(_) => Outbound::Collision,
+            Scope::Shared(_) => Outbound::NotRecipient,
+        }
     }
 
     pub fn outbound(&self, e: &Entry) -> Result<Outbound> {
@@ -493,38 +694,31 @@ impl Ctx {
             plain = read_opt(&plain_path).unwrap_or_default();
             cipher = read_opt(&cipher_path);
         }
+        let Some(kr) = self.ensure_keyring(&e.scope)? else {
+            return Ok(Self::unreadable(e));
+        };
         let current = match &cipher {
-            Some(c) => match self.decrypt(c)? {
+            Some(c) => match self.decrypt(e, c)? {
                 Some(d) => Some(d),
-                None => {
-                    return Ok(match e.scope {
-                        Scope::User(_) => Outbound::Collision,
-                        Scope::Shared(_) => Outbound::NotRecipient,
-                    });
-                }
+                None => return Ok(Self::unreadable(e)),
             },
             None => None,
         };
-        let Some(target) = self.target_list(e, current.as_ref()) else {
-            return Ok(Outbound::NotRecipient);
-        };
-        if target.is_empty() {
-            return Ok(Outbound::NoRecipients);
-        }
+        let key = kr.current();
         if let (Some(d), Some(c)) = (&current, &cipher)
             && d.content == plain
-            && d.list.key_set() == target.key_set()
-            && d.list.revoked_set() == target.revoked_set()
+            && d.key == key.id
         {
             self.state.set_base(&e.cipher, c)?;
-            self.write_mirror(&e.scope, &target, true)?;
+            self.write_mirror(&e.scope, &kr.list, true)?;
             return Ok(Outbound::InSync);
         }
-        let new = crypto::encrypt(&target, &plain)?;
+        let reuse: Vec<&Opened> = current.iter().collect();
+        let new = envfile::seal(&plain, &e.scope.label(), &e.plain, key, &reuse).render();
         write_file(&cipher_path, &new)?;
         self.repo.add(std::slice::from_ref(&e.cipher))?;
         self.state.set_base(&e.cipher, &new)?;
-        self.write_mirror(&e.scope, &target, true)?;
+        self.write_mirror(&e.scope, &kr.list, true)?;
         Ok(Outbound::Encrypted)
     }
 
@@ -537,33 +731,25 @@ impl Ctx {
         if base.as_deref() == Some(cipher.as_slice()) && plain.is_some() {
             return Ok(Inbound::InSync);
         }
-        let Some(new) = self.decrypt(&cipher)? else {
+        let Some(new) = self.decrypt(e, &cipher)? else {
             return Ok(Inbound::NotRecipient);
         };
-        let base_dec = base.as_ref().and_then(|b| self.decrypt(b).ok().flatten());
-        if let Some(old) = &base_dec {
-            let changes = old.list.changes(&new.list);
-            if !changes.is_empty() {
-                ui::warn(format!(
-                    "recipients of {} changed in {}:\n  {}",
-                    e.cipher,
-                    self.repo.last_change(&e.cipher),
-                    changes.join("\n  ")
-                ));
-            }
-        }
+        let base_content = base
+            .as_ref()
+            .and_then(|b| self.decrypt_any(e, b).ok().flatten())
+            .map(|b| b.content);
         let result = match plain {
             None => {
                 self.write_plain(e, &new.content)?;
                 Inbound::Restored
             }
             Some(p) if p == new.content => Inbound::InSync,
-            Some(p) if base_dec.as_ref().is_some_and(|b| b.content == p) => {
+            Some(p) if base_content.as_ref() == Some(&p) => {
                 self.write_plain(e, &new.content)?;
                 Inbound::Updated
             }
             Some(p) => {
-                let ancestor = base_dec.map(|b| b.content).unwrap_or_default();
+                let ancestor = base_content.unwrap_or_default();
                 match merge::merge3(&ancestor, &p, &new.content, "local", "incoming") {
                     Ok(merged) => {
                         self.write_plain(e, &merged)?;
@@ -579,6 +765,78 @@ impl Ctx {
         };
         self.state.set_base(&e.cipher, &cipher)?;
         Ok(result)
+    }
+
+    /// Reports member changes in keyrings that changed since the last sync.
+    fn inbound_keyrings(&self) -> Result<()> {
+        for scope in self.scopes_here() {
+            let path = scope.keyring();
+            let Some(bytes) = read_opt(&self.abs(&path)) else {
+                continue;
+            };
+            let base = self.state.base(&path);
+            if base.as_deref() == Some(bytes.as_slice()) {
+                continue;
+            }
+            self.forget(&scope);
+            if let Access::Member(new) = self.access(&scope)? {
+                let commit = self.repo.last_change(&path);
+                if let Some(old) = base.and_then(|b| Keyring::decrypt(&b, &self.ids).ok().flatten())
+                {
+                    let changes = old.list.changes(&new.list);
+                    if !changes.is_empty() {
+                        ui::warn(format!(
+                            "members of {} changed in {commit}:\n  {}",
+                            scope.dir(),
+                            changes.join("\n  ")
+                        ));
+                    }
+                }
+                if self.drops_keys(&scope, &new, &bytes) {
+                    ui::warn(format!(
+                        "{path} lacks keys its previous version held, as of {commit}. gse keeps \
+                         every key, so someone replaced the keyring, perhaps to read what you \
+                         encrypt next. Check that commit before syncing secrets into {}.",
+                        scope.dir()
+                    ));
+                }
+            }
+            self.state.set_base(&path, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the keyring `kr` (with bytes `bytes`) lacks a key that a
+    /// version it replaced held. gse never drops a key, so only a keyring
+    /// someone replaced does. The versions it replaced are HEAD's when the
+    /// working tree differs from HEAD, else those in the parents of the
+    /// commit that last changed it. Versions this machine cannot read count
+    /// as holding nothing.
+    fn drops_keys(&self, scope: &Scope, kr: &Keyring, bytes: &[u8]) -> bool {
+        let path = scope.keyring();
+        let show = |rev: &str| self.repo.run(&["show", &format!("{rev}:{path}")]).ok();
+        let previous: Vec<String> = match show("HEAD") {
+            Some(head) if head.as_bytes() != bytes => vec![head],
+            Some(_) => {
+                let last = self
+                    .repo
+                    .run(&["log", "-1", "--format=%H", "HEAD", "--", &path])
+                    .unwrap_or_default();
+                let parents = self
+                    .repo
+                    .run(&["rev-parse", &format!("{}^@", last.trim())])
+                    .unwrap_or_default();
+                parents.lines().filter_map(show).collect()
+            }
+            None => Vec::new(),
+        };
+        let ids = kr.ids();
+        previous.iter().any(|text| {
+            Keyring::decrypt(text.as_bytes(), &self.ids)
+                .ok()
+                .flatten()
+                .is_some_and(|old| !old.ids().is_subset(&ids))
+        })
     }
 
     fn report_outbound(&self, e: &Entry, o: &Outbound) {
@@ -598,9 +856,6 @@ impl Ctx {
                         e.plain
                     ));
                 }
-            }
-            Outbound::NoRecipients => {
-                ui::warn(format!("{} has no recipients to encrypt to", e.plain))
             }
             Outbound::Conflicted => ui::warn(format!(
                 "{} has conflict markers; resolve them, then run `gse sync`",
@@ -682,15 +937,12 @@ impl Ctx {
     }
 
     /// The post-commit hook. `git commit <path>` runs pre-commit against a
-    /// temporary index, so ciphertext staged there reaches the commit but not
-    /// the real index; staging it again keeps the index level with HEAD.
+    /// temporary index, so files staged there reach the commit but not the
+    /// real index; staging them again keeps the index level with HEAD.
     pub fn post_commit(&self) -> Result<()> {
         let mut paths: Vec<String> = Vec::new();
         for e in self.entries()? {
-            for path in [
-                e.cipher.clone(),
-                format!("{}/recipients.txt", e.scope.dir()),
-            ] {
+            for path in [e.cipher.clone(), e.scope.mirror(), e.scope.keyring()] {
                 if self.abs(&path).exists() && !paths.contains(&path) {
                     paths.push(path);
                 }
@@ -718,6 +970,9 @@ impl Ctx {
         if skip_mid_operation && self.repo.operation_in_progress() {
             return Ok(());
         }
+        if let Err(err) = self.inbound_keyrings() {
+            ui::warn(format!("{err:#}"));
+        }
         for e in self.entries()? {
             match self.inbound(&e) {
                 Ok(r) => self.report_inbound(&e, &r),
@@ -735,6 +990,9 @@ impl Ctx {
         let entries = self.entries()?;
         let mut clean = true;
         if !self.repo.operation_in_progress() {
+            if let Err(err) = self.inbound_keyrings() {
+                ui::warn(format!("{err:#}"));
+            }
             for e in &entries {
                 match self.inbound(e) {
                     Ok(r) => {
@@ -776,7 +1034,7 @@ impl Ctx {
                 "missing".into()
             });
         };
-        let Some(d) = self.decrypt(&c)? else {
+        let Some(d) = self.decrypt(e, &c)? else {
             return Ok(match &e.scope {
                 Scope::User(_) => "unreadable: your keys cannot open it".into(),
                 Scope::Shared(s) => format!("not a recipient of {s}"),
@@ -786,7 +1044,12 @@ impl Ctx {
             return Ok("plaintext missing: `gse sync` restores it".into());
         };
         if p == d.content {
-            return Ok("in sync".into());
+            let current = self.keyring(&e.scope)?.map(|k| k.current().id.clone());
+            return Ok(if current.as_deref() == Some(d.key.as_str()) {
+                "in sync".into()
+            } else {
+                "older key: `gse sync` re-encrypts it".into()
+            });
         }
         let base = self.state.base(&e.cipher);
         if base.as_deref() == Some(c.as_slice()) {
@@ -794,7 +1057,7 @@ impl Ctx {
         }
         let base_content = base
             .as_ref()
-            .and_then(|b| self.decrypt(b).ok().flatten())
+            .and_then(|b| self.decrypt_any(e, b).ok().flatten())
             .map(|b| b.content);
         Ok(if base_content.as_deref() == Some(p.as_slice()) {
             "incoming changes: `gse sync` decrypts them".into()
@@ -832,27 +1095,30 @@ impl Ctx {
                 println!("note: {}", rsa_note("your personal files", &rsa));
             }
         }
-        for scope in self.shared_scopes() {
-            if let ScopeInfo::Member(list) = self.scope_info(&scope) {
-                let rsa = list.rsa_owners();
+        for name in self.shared_scopes() {
+            let scope = Scope::Shared(name.clone());
+            if let Ok(Some(kr)) = self.keyring(&scope) {
+                let rsa = kr.list.rsa_owners();
                 if !rsa.is_empty() {
-                    println!(
-                        "note: {}",
-                        rsa_note(&format!("scope {scope}'s files"), &rsa)
-                    );
+                    println!("note: {}", rsa_note(&format!("scope {name}'s files"), &rsa));
                 }
-                let mirror = self.abs(&format!(".gse/shared/{scope}/recipients.txt"));
-                let drifted = std::fs::read_to_string(&mirror)
+                let drifted = std::fs::read_to_string(self.abs(&scope.mirror()))
                     .ok()
                     .and_then(|t| RecipientList::parse(&t).ok())
-                    .is_none_or(|m| m.key_set() != list.key_set());
+                    .is_none_or(|m| m.key_set() != kr.list.key_set());
                 if drifted {
                     println!(
-                        "warning: .gse/shared/{scope}/recipients.txt differs from the scope's encrypted list; `gse sync` restores it"
+                        "warning: {} differs from the scope's keyring; `gse sync` restores it",
+                        scope.mirror()
                     );
                 }
             }
         }
         Ok(())
     }
+}
+
+fn open_with(file: &EnvFile, e: &Entry, key: &Key) -> Result<Opened> {
+    envfile::open(file, &e.scope.label(), &e.plain, key)
+        .with_context(|| format!("cannot decrypt {}", e.cipher))
 }

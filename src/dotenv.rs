@@ -67,65 +67,130 @@ fn comment_start(s: &str) -> Option<usize> {
     (1..bytes.len()).find(|&i| bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace())
 }
 
-pub fn parse(text: &str) -> Vec<Var> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = text.lines().collect();
+/// What a run of lines in an env file holds.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Item {
+    /// An empty or whitespace-only line.
+    Blank,
+    /// A comment, or any other line that sets nothing.
+    Comment,
+    Var(Var),
+}
+
+/// One item and how many lines it spans: a quoted value can continue onto
+/// later lines.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scanned {
+    pub lines: usize,
+    pub item: Item,
+}
+
+/// The lines of `text`, without their `\n`; a final newline ends the last line
+/// rather than starting an empty one.
+pub fn lines(text: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if text.is_empty() || text.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+/// Groups `lines` into items. Each line belongs to exactly one item.
+pub fn scan(lines: &[&str]) -> Vec<Scanned> {
+    let line_at = |i: usize| {
+        let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
+        if i == 0 {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        }
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i].trim_start();
+        let start = i;
+        let line = line_at(i).trim_start();
         i += 1;
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
-        let Some((key, raw)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        if !valid_key(key) {
-            continue;
-        }
-        let trimmed = raw.trim_start();
-        let quote = trimmed
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '"' | '\'' | '`'));
-        let (value, comment) = match quote {
-            Some(q) => {
-                let mut body = String::new();
-                let mut rest = &trimmed[1..];
-                let mut tail = String::new();
-                loop {
-                    if let Some(end) = find_close(rest, q) {
-                        body.push_str(&rest[..end]);
-                        tail = rest[end + 1..].to_string();
-                        break;
-                    }
-                    body.push_str(rest);
-                    if i >= lines.len() {
-                        break;
-                    }
-                    body.push('\n');
-                    rest = lines[i];
-                    i += 1;
-                }
-                let value = if q == '"' { unescape(&body) } else { body };
-                (value, tail)
+        let item = if line.is_empty() {
+            Item::Blank
+        } else if line.starts_with('#') {
+            Item::Comment
+        } else {
+            match parse_var(line, &mut i, lines.len(), line_at) {
+                Some(var) => Item::Var(var),
+                None => Item::Comment,
             }
-            None => match comment_start(raw) {
-                Some(k) => (raw[..k].trim().to_string(), raw[k..].to_string()),
-                None => (raw.trim().to_string(), String::new()),
-            },
         };
-        let personal = comment.trim_start().starts_with("#personal");
-        out.push(Var {
-            key: key.to_string(),
-            value,
-            personal,
+        out.push(Scanned {
+            lines: i - start,
+            item,
         });
     }
     out
+}
+
+/// Parses an assignment starting on `line`, advancing `next` past any lines a
+/// quoted value continues onto.
+fn parse_var<'a>(
+    line: &'a str,
+    next: &mut usize,
+    count: usize,
+    line_at: impl Fn(usize) -> &'a str,
+) -> Option<Var> {
+    let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+    let (key, raw) = line.split_once('=')?;
+    let key = key.trim();
+    if !valid_key(key) {
+        return None;
+    }
+    let trimmed = raw.trim_start();
+    let quote = trimmed
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '\'' | '`'));
+    let (value, comment) = match quote {
+        Some(q) => {
+            let mut body = String::new();
+            let mut rest = &trimmed[1..];
+            let mut tail = String::new();
+            loop {
+                if let Some(end) = find_close(rest, q) {
+                    body.push_str(&rest[..end]);
+                    tail = rest[end + 1..].to_string();
+                    break;
+                }
+                body.push_str(rest);
+                if *next >= count {
+                    break;
+                }
+                body.push('\n');
+                rest = line_at(*next);
+                *next += 1;
+            }
+            let value = if q == '"' { unescape(&body) } else { body };
+            (value, tail)
+        }
+        None => match comment_start(raw) {
+            Some(k) => (raw[..k].trim().to_string(), raw[k..].to_string()),
+            None => (raw.trim().to_string(), String::new()),
+        },
+    };
+    let personal = comment.trim_start().starts_with("#personal");
+    Some(Var {
+        key: key.to_string(),
+        value,
+        personal,
+    })
+}
+
+pub fn parse(text: &str) -> Vec<Var> {
+    scan(&lines(text))
+        .into_iter()
+        .filter_map(|s| match s.item {
+            Item::Var(var) => Some(var),
+            _ => None,
+        })
+        .collect()
 }
 
 pub struct Layered {
@@ -204,7 +269,7 @@ pub fn resolve(stack: &str) -> Result<Layered> {
         let Ok(cipher) = std::fs::read(ctx.abs(&entry.cipher)) else {
             continue;
         };
-        match ctx.decrypt(&cipher)? {
+        match ctx.decrypt(&entry, &cipher)? {
             Some(d) => texts.push(String::from_utf8_lossy(&d.content).into_owned()),
             None => ui::warn(format!("{name}: your keys cannot open {}", entry.cipher)),
         }
@@ -318,6 +383,27 @@ mod tests {
                 ("G".into(), "".into(), true),
             ]
         );
+    }
+
+    #[test]
+    fn scan_groups_every_line() {
+        let text = "\u{feff}# c\r\nA=1\r\n\r\nF=\"multi\nline\"\n  \nbad\nexport B='x'";
+        let lines = lines(text);
+        let scanned = scan(&lines);
+        let spans: Vec<usize> = scanned.iter().map(|s| s.lines).collect();
+        assert_eq!(spans, [1, 1, 1, 2, 1, 1, 1]);
+        assert_eq!(spans.iter().sum::<usize>(), lines.len());
+        assert!(matches!(scanned[0].item, Item::Comment));
+        assert!(matches!(&scanned[1].item, Item::Var(v) if v.key == "A" && v.value == "1"));
+        assert!(matches!(scanned[2].item, Item::Blank));
+        assert!(matches!(&scanned[3].item, Item::Var(v) if v.value == "multi\nline"));
+        assert!(matches!(scanned[4].item, Item::Blank));
+        assert!(matches!(scanned[5].item, Item::Comment));
+        assert!(matches!(&scanned[6].item, Item::Var(v) if v.key == "B"));
+        assert_eq!(super::lines("A=1\n"), ["A=1"]);
+        assert_eq!(super::lines("A=1"), ["A=1"]);
+        assert!(super::lines("").is_empty());
+        assert_eq!(super::lines("\n"), [""]);
     }
 
     #[test]

@@ -1,16 +1,17 @@
 # git-secure-env
 
-git-secure-env (`gse`) commits your `.env` files to git, encrypted. Plaintext
-env files stay gitignored. Global git hooks encrypt them into `.gse/` on
-commit, and decrypt them on pull, checkout, and rebase, merging when both
-sides changed. Your secrets follow the repository to every machine and
-teammate that should have them.
+git-secure-env (`gse`) commits your `.env` files to git with each value
+encrypted. Plaintext env files stay gitignored. Global git hooks encrypt them
+into `.gse/` on commit, and decrypt them on pull, checkout, and rebase,
+merging when both sides changed. Your secrets follow the repository to every
+machine and teammate that should have them, and pull requests show which
+variables changed.
 
 ```
       laptop                          git                         desktop
  ┌──────────────┐   commit   ┌───────────────────┐    pull    ┌──────────────┐
  │ .env.local   │ ─────────> │ .gse/users/alice/ │ ─────────> │ .env.local   │
- │ (gitignored) │  encrypt   │   .env.local.age  │  decrypt   │ (gitignored) │
+ │ (gitignored) │  encrypt   │  .env.local.jsonl │  decrypt   │ (gitignored) │
  │              │            │ (encrypted)       │  + merge   │              │
  └──────────────┘            └───────────────────┘            └──────────────┘
 ```
@@ -75,8 +76,13 @@ never collide.
 encrypted to a group. Grant each teammate's gse key, or a GitHub username to
 use their `ssh-rsa` keys. CI gets a scope and a key of its own.
 
+**Readable diffs.** Variable names stay readable in `.gse/`, so a pull
+request shows which variables changed. Values and comments stay encrypted,
+and unchanged lines keep their ciphertext. Locally, `git diff` shows the
+plaintext.
+
 **Merges.** When both sides change an env file, gse merges the plaintext and
-leaves conflict markers where edits overlap. `git diff` shows plaintext diffs.
+leaves conflict markers where edits overlap.
 
 **Layering.** Personal values override team values. `gse run -- <cmd>` runs a
 command with `.env` layered under `.env.local`.
@@ -85,10 +91,15 @@ command with `.env` layered under `.env.local`.
 one with unresolved conflict markers. Anything else warns and lets the commit
 through.
 
-**Post-quantum encryption.** gse keys are hybrid post-quantum
-[age](https://age-encryption.org) keys (ML-KEM-768 with X25519), so the
-ciphertexts git keeps forever stay safe from future quantum computers. age
-v1.3.0 and later decrypt them with `age -d`, without gse.
+**Post-quantum encryption.** Each scope's keys live in a keyring encrypted
+with [age](https://age-encryption.org) to the scope's members' hybrid
+post-quantum keys (ML-KEM-768 with X25519). Values use XChaCha20-Poly1305
+with 256-bit keys. The ciphertexts git keeps forever stay safe from future
+quantum computers.
+
+**Small files.** Each member adds about 5 KB to their scope's keyring, once.
+Env files grow by about 100 bytes per line, whatever the team size, and
+granting access rewrites only the keyring.
 
 **Cross-platform.** One binary for macOS (Apple Silicon), Linux (x86_64,
 arm64), and Windows (x86_64).
@@ -100,7 +111,7 @@ On your laptop, edit an env file, then commit and push with your code:
 ```sh
 $ echo 'STRIPE_KEY=sk_test_123' >> .env.local
 $ git commit -am "Add billing"
-gse: encrypted .env.local -> .gse/users/alice/.env.local.age
+gse: encrypted .env.local -> .gse/users/alice/.env.local.jsonl
 $ git push
 ```
 
@@ -169,15 +180,15 @@ new clone, the checkout hook decrypts your files.
 
 ### Use several machines
 
-Your personal files encrypt to your personal key list. A machine gets access
-in one of three ways:
+Your personal keyring encrypts to your personal key list. A machine gets
+access in one of three ways:
 
 - **Copy your identity.** Run `gse keygen --import <file>` with
   `~/.config/gse/identity.txt` from a machine you already use.
 - **Use your GitHub RSA keys.** `gse keygen --github <you>` adds the `ssh-rsa`
   keys on your GitHub account to the list. Run it on each machine;
   `gse refresh --me` picks up keys you add to GitHub later. RSA keys limit
-  your personal files to RSA strength.
+  your personal keyring to RSA strength.
 - **Grant the machine's own key.** On the new machine, `gse keygen` prints its
   key; an `ssh-rsa` public key works too. On a machine that already has
   access:
@@ -193,7 +204,8 @@ machines' keys to its list. Each of your repositories gets a new key at its
 next commit from a machine whose list has it.
 
 To remove a machine, revoke its key from another machine, then rotate the
-secrets it could read. Your other machines drop the key when they next sync.
+secrets it could read. Revoking rotates your personal key and re-encrypts
+your files; your other machines drop the key when they next sync.
 
 ```sh
 gse revoke desktop --scope user
@@ -210,8 +222,12 @@ gse sync                            # encrypt it to you, the scope's first membe
 gse grant --key age1pq1... --name alice --scope team
 git commit -m "Share .env with the team"
 
-gse revoke alice --scope team       # re-encrypt without alice, then rotate the secrets
+gse revoke alice --scope team       # rotate the scope key without alice, then rotate the secrets
 ```
+
+Granting re-encrypts only the scope's keyring. A new member receives every
+key the scope has used, so they can read its history too. Revoking adds a key
+the revoked member never sees and re-encrypts the scope's files with it.
 
 gse also encrypts to `ssh-rsa` keys. Grant a GitHub username to use the RSA
 keys on their account, or pass an RSA public key to `--key`; members decrypt
@@ -223,8 +239,8 @@ gse grant --key "$(cat carol_id_rsa.pub)" --name carol --scope team
 gse refresh                         # re-fetch GitHub keys
 ```
 
-A file is only as strong as its weakest key, so RSA keys limit a scope to RSA
-strength; `gse status` and `gse doctor` name their owners. gse skips
+A keyring is only as strong as its weakest key, so RSA keys limit a scope to
+RSA strength; `gse status` and `gse doctor` name their owners. gse skips
 `ssh-ed25519` and X25519 keys, which
 [recent research](https://words.filippo.io/nsa-advisory/) suggests quantum
 computers will break before RSA. A member whose RSA key lives only in an agent
@@ -311,21 +327,31 @@ with unresolved conflict markers. `GSE_SKIP=1` skips gse for one command.
 
 - Plaintext stays gitignored. A machine without gse syncs nothing and leaks
   nothing.
-- Each ciphertext carries its recipient list inside the encryption. Hooks
-  encrypt shared files to that list, so editing `recipients.txt` changes
-  nothing; only `grant`, `revoke`, and `refresh`, which require decrypting,
-  change it.
-- Personal files encrypt to the keys already on them plus this machine's
+- Anyone who can read the repository sees variable names, the number of
+  lines, and each value's length rounded up to 16 bytes. Values and comments
+  stay encrypted.
+- Each scope's keyring holds its member list and keys, encrypted to its
+  members. Hooks encrypt with the keyring's current key, so editing
+  `recipients.txt` changes nothing; only `grant`, `revoke`, and `refresh`,
+  which require decrypting the keyring, change the members.
+- Each value is bound to its variable, file, and scope. Moving a ciphertext to
+  another variable, such as one a build ships to browsers, makes it fail to
+  decrypt.
+- Your personal keyring holds the keys already on it plus this machine's
   list, so no machine drops a key you added on another. A key someone else
-  adds to your directory stays until you revoke it, and gse warns about it
-  whenever it re-encrypts one of your files.
-- gse keys are post-quantum. A file encrypted to an `ssh-rsa` key is only as
-  strong as RSA; `gse status` and `gse doctor` name the owners of RSA keys.
-- Pulls report recipient changes with the commit and author.
-- Revoking re-encrypts, but git history keeps old versions: rotate the
-  secrets.
-- Push access stays trusted. Someone who can push can replace a ciphertext
-  outright, which wipes its content and shows up as a recipient change.
+  adds stays until you revoke it, and gse warns about it whenever it encrypts
+  one of your files.
+- gse keys are post-quantum, and values use 256-bit symmetric keys. A keyring
+  encrypted to an `ssh-rsa` key is only as strong as RSA; `gse status` and
+  `gse doctor` name the owners of RSA keys.
+- New members can read the scope's history. Revoking rotates the scope key,
+  but git history keeps old versions: rotate the secrets.
+- Pulls report member changes with the commit and author.
+- Push access stays trusted. Someone who can push can replace a keyring
+  outright. gse warns on pull and clone, because the replacement lacks the
+  scope's earlier keys; check that commit before syncing secrets into the
+  scope. Someone who can push can also delete, reorder, or roll back lines in
+  an env file.
 
 [DESIGN.md](DESIGN.md) covers the design in depth.
 
